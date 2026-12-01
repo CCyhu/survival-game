@@ -1,12 +1,12 @@
-// Emberwood Survival — unified input manager. One clear job: keys and mouse.
-// Raw events become semantic actions; game keys never scroll the page.
+// Unified input manager: semantic keyboard actions, HUD click triggers and
+// mouse state, without page scrolling. One job: raw events in, actions out.
 export const KEYMAP = {
   KeyA: 'left', ArrowLeft: 'left',
   KeyD: 'right', ArrowRight: 'right',
   KeyE: 'gather',
   Space: 'swing',
   KeyB: 'fire', KeyQ: 'wall', KeyR: 'trap', KeyT: 'torch',
-  KeyC: 'roast', KeyK: 'cook', KeyU: 'axe2', KeyS: 'shelter',
+  KeyC: 'roast', KeyK: 'cook', KeyU: 'axe2', KeyS: 'shelter', KeyX: 'eatBerry',
   KeyF: 'bandage', KeyV: 'spear', KeyH: 'herb',
   KeyP: 'pause', Escape: 'pause',
   KeyM: 'mute', Enter: 'start',
@@ -50,9 +50,9 @@ export class InputManager {
     canvas.addEventListener('click', this._onClick);
   }
 
+  trigger(action) { this.pressed.add(action); }
   isHeld(action) { return this.held.has(action); }
   wasPressed(action) { return this.pressed.has(action); }
-  // Call once per frame, after the update, so "pressed" lasts exactly one frame.
   endFrame() {
     this.pressed.clear();
     this.mouse.clicked = false;

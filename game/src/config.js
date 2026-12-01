@@ -1,120 +1,130 @@
-// Emberwood Survival — tuning, palette and UI tokens. One clear job: numbers.
-// All art is code-drawn pixel art (see sprites.js); every colour lives in PALETTE.
+// Emberwood Survival v5.1 — shared tuning numbers and palette.
+// One file, one job: every magic number in the game lives here.
 export const CONFIG = {
+  // World geometry (world units; the world canvas is 640x360, shown 2x).
   worldWidth: 2400,
-  groundY: 560,
-  viewW: 1280,
-  viewH: 720,
-  dayLength: 90, // seconds: 50 day, 10 dusk, 30 night
-  daySeconds: 50,
-  duskSeconds: 10,
-  nightSeconds: 30,
-  lookAhead: 130,
-  camFollow: 5,
+  worldHeight: 360,
+  groundY: 300,
+  viewWidth: 640,
+  viewHeight: 360,
+  displayWidth: 1280,
+  displayHeight: 720,
+  zoom: 2,
+
+  // Player.
   playerSpeed: 230,
-  playerRadius: 20,
-  axeDamage: 1,
-  axe2Damage: 2,
+  playerSpawnX: 1200,
+  playerWidth: 60,
+  playerHeight: 76,
   axeRange: 96,
   spearRange: 140,
-  spearDamage: 2,
+
+  // Day / night rhythm (seconds per day: 50 day, 10 dusk, 30 night).
+  daySeconds: 90,
+  dayEnd: 50,
+  duskEnd: 60,
+  dawnBonus: 150,
+
+  // Camera.
+  lookAhead: 130,
+  cameraSmooth: 5,
+
+  // Gathering.
   gatherRange: 90,
   gatherTime: 0.9,
+  gatherTimeAxe2: 0.54,
+
+  // Needs (points per second).
+  hungerDrain: 0.55,
+  warmthNightDrain: 1.1,
+  warmthRainExtra: 0.8,
+  warmthFireRecover: 3.0,
+  warmthShelterRecover: 1.2,
+  hpStarveDrain: 1.0,
+  hpFreezeDrain: 1.5,
+
+  // Combat.
+  wolfBite: 9,
+  bearSwipe: 18,
   fireRadius: 225,
-  fireWarmRadius: 260,
-  torchSeconds: 20,
-  wolfSpeed: 150,
-  prowlerSpeed: 210,
-  alphaSpeed: 120,
-  bearSpeed: 80,
-  wolfLungeSpeed: 420,
-  parryWindow: 0.45,
+  fireRadiusRain: 140,
+  trapDamage: 2,
+  wallWolfChews: 3,
+  wallBearChews: 2,
+
+  // Wolves.
   maxWolves: 8,
-  dawnBonus: 150,
+  wolfSpeedTimber: 95,
+  wolfSpeedProwler: 150,
+  wolfSpeedAlpha: 110,
+  bearSpeed: 42,
+
+  // Limits.
+  maxFires: 6,
+  maxWalls: 10,
+  maxTraps: 8,
+  maxShelters: 4,
 };
 
-// Pixel-art palette. Index 0 is always transparent. Matrices in sprites.js
-// reference these indices with single characters: 0-9, then a-z for 10-35.
-export const PALETTE = [
-  null,       // 0 transparent
-  '#241a12',  // 1 outline
-  '#3a2a1a',  // 2 shadow
-  '#d95763',  // 3 red (danger, wolf eyes)
-  '#f2c14e',  // 4 gold
-  '#eec39a',  // 5 skin
-  '#5a7d3c',  // 6 jacket green
-  '#3d5a28',  // 7 jacket dark
-  '#f5f0e6',  // 8 white
-  '#5a3a22',  // 9 hair brown
-  '#4a3a2e',  // a pants
-  '#2e2018',  // b boot
-  '#8b5e3c',  // c wood
-  '#b07d4f',  // d wood light
-  '#e07830',  // e leaf orange
-  '#e8a83e',  // f leaf yellow
-  '#2e5a3a',  // g pine
-  '#1e4028',  // h pine dark
-  '#8a8a92',  // i stone
-  '#5a5a62',  // j stone dark
-  '#c03048',  // k berry red
-  '#d04040',  // l mushroom red
-  '#f2e4c8',  // m mushroom cream
-  '#6fae4e',  // n herb green
-  '#ff8c2e',  // o fire orange
-  '#ffd23e',  // p fire yellow
-  '#7a7568',  // q wolf grey
-  '#4a463e',  // r wolf dark
-  '#6b4a2f',  // s bear brown
-  '#4a3018',  // t bear dark
-  '#c8ccd4',  // u steel
-  '#6a8f3c',  // v grass
-  '#4a6e2a',  // w grass dark
-  '#7a5a38',  // x dirt
-  '#5a4028',  // y dirt dark
-  '#ffd9a0',  // z fire glow
-];
-
-// Semantic UI tokens (better-colors): one meaning per token, contrast >= 4.5:1
-// against the dark HUD panels they sit on.
-export const TOKENS = {
-  panel: 'rgba(16, 20, 16, 0.88)',
-  panelEdge: 'rgba(255, 255, 255, 0.14)',
-  ink: '#f5f0e6',
-  inkDim: '#c9c2b2',
-  health: '#e5484d',
-  hunger: '#f2b705',
-  warmth: '#ff7a1a',
-  danger: '#ff5a4e',
-  accent: '#f2c14e',
-  good: '#7fce5a',
-  skyDay: ['#9fd3ef', '#e8f3ee'],
-  skyDusk: ['#e07830', '#5a3a5a'],
-  skyNight: ['#0c1226', '#1e2a4a'],
-};
-
-// Crafting and gathering costs, in inventory units.
+// Crafting costs and effects, keyed by craft action.
 export const COSTS = {
-  fire: { wood: 5, stone: 3 },
-  wall: { wood: 4 },
-  trap: { wood: 3, stone: 2 },
-  torch: { wood: 1 },
-  axe2: { wood: 6, stone: 4 },
-  shelter: { wood: 8, stone: 4 },
-  bandage: { berries: 2 },
-  spear: { wood: 4, stone: 2 },
+  fire: { wood: 5, stone: 3, label: 'FIRE', cost: '5W 3S' },
+  wall: { wood: 4, label: 'WALL', cost: '4W' },
+  trap: { wood: 3, stone: 2, label: 'TRAP', cost: '3W 2S' },
+  shelter: { wood: 8, stone: 4, label: 'SHELTER', cost: '8W 4S' },
+  spear: { wood: 4, stone: 2, label: 'SPEAR', cost: '4W 2S' },
+  axe2: { wood: 6, stone: 4, label: 'AXE II', cost: '6W 4S' },
+  torch: { wood: 1, label: 'TORCH', cost: '1W' },
+  bandage: { berries: 2, label: 'BANDAGE', cost: '2B' },
+  herb: { herb: 1, label: 'HERB', cost: '+10HP' },
+  roast: { meat: 1, label: 'ROAST', cost: '1 MEAT' },
+  cook: { mushroom: 1, label: 'COOK', cost: '1 SHRM' },
+  eatBerry: { berries: 1, label: 'EAT BERRY', cost: '1 BERRY' },
 };
 
-export const ITEMS = [
-  { key: 'wood', name: 'WOOD', slot: 1 },
-  { key: 'stone', name: 'STONE', slot: 2 },
-  { key: 'berries', name: 'BERRIES', slot: 3 },
-  { key: 'meat', name: 'MEAT', slot: 4 },
-  { key: 'torch', name: 'TORCH', slot: 5 },
-  { key: 'mushroom', name: 'SHROOM', slot: 6 },
-  { key: 'herb', name: 'HERB', slot: 7 },
-];
-
-// Type scale (better-typography): one ladder, tabular numbers for scores.
-export const TYPE = {
-  title: 44, heading: 34, sub: 22, body: 18, small: 14, tiny: 12,
+// Shared autumn palette for every sprite matrix (index 0 is transparent).
+export const PALETTE = {
+  '.': null,
+  K: '#241a12', // outline, near-black brown
+  S: '#f2c69a', // skin
+  s: '#d9a06f', // skin shade
+  H: '#5a3a22', // hair dark
+  h: '#7a5230', // hair light
+  J: '#5d7a3a', // jacket green
+  j: '#47602c', // jacket dark
+  L: '#7fae56', // jacket light
+  P: '#3e3a34', // trousers
+  p: '#2e2a26', // trousers dark
+  B: '#2e2419', // boots
+  R: '#c23b2e', // scarf red
+  G: '#4a6b2f', // backpack green
+  g: '#38511f', // backpack dark
+  A: '#c8ccd4', // axe steel
+  a: '#8a6a42', // axe wood
+  W: '#9a9a92', // timber wolf grey
+  w: '#6e6e66', // timber wolf dark
+  V: '#4a5568', // prowler blue-grey
+  v: '#2e3644', // prowler dark
+  M: '#e8e4da', // alpha white mane
+  m: '#b8b4ac', // alpha grey
+  E: '#ffffff', // eye white
+  e: '#ff3b30', // eye red
+  N: '#1c1410', // nose
+  D: '#7a5230', // bear brown
+  d: '#5e3d22', // bear dark
+  T: '#3f6b2f', // pine green
+  t: '#2c4f22', // pine dark
+  O: '#d07a2e', // oak orange
+  o: '#a85a1e', // oak dark
+  U: '#8a5a32', // trunk
+  u: '#6b4423', // trunk dark
+  C: '#9a9aa2', // rock grey
+  c: '#6e6e76', // rock dark
+  Y: '#e04058', // berry red
+  Q: '#d94f3d', // mushroom cap
+  q: '#f2e8d8', // mushroom stem
+  Z: '#7cc04e', // herb green
+  F: '#ff9a1a', // fire orange
+  f: '#ffd23e', // fire yellow
+  n: '#ff5a2e', // fire deep orange
 };
