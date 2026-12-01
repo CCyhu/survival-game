@@ -2,10 +2,15 @@
 // day/night clock, hunger and health, gatherable trees/rocks/bushes, campfires and walls
 // the player builds, and the wolves that come at night. step() advances one fixed step
 // and returns what happened as bit flags, so the caller can react (sounds, announcements)
-// without the world knowing about screens or sound. Nothing here allocates after
-// createWorld returns, except the small float/particle lists which are capped.
+// without the world knowing about screens or sound.
+//
+// Nothing here allocates after createWorld returns. Wolves, campfires, walls, floating
+// texts and particles are fixed pools handed out by flag: a dead wolf, a burnt-out
+// particle or a spent float goes back in its pool instead of being created and thrown
+// away, so a long night never grows the heap. Weather rides the same pool: leaves drift
+// down by day, fireflies rise at night.
 import {
-  BUILD, DAY_LENGTH, FIELD, NEEDS, NODES, PLAYER, SCORE, TORCH, WOLF,
+  BUILD, DAY_LENGTH, FIELD, NEEDS, NODES, PLAYER, POOLS, SCORE, TORCH, WEATHER, WOLF,
 } from './config.js';
 
 export const EVENT_HIT = 1;
@@ -22,10 +27,6 @@ export const EVENT_HOWL = 1024;
 
 export const SLOT_NAMES = ['wood', 'stone', 'berries', 'torch'];
 export const SLOT_LABELS = ['Wood', 'Stone', 'Berries', 'Torch'];
-
-const MAX_WOLVES = 6;
-const MAX_FLOATS = 24;
-const MAX_PARTICLES = 120;
 
 function clamp(value, min, max) {
   return value < min ? min : value > max ? max : value;
@@ -50,14 +51,28 @@ export function createWorld(random) {
       alive: true, sway: random() * Math.PI * 2, canopy: Math.floor(random() * 4),
     });
   }
+  // The wolf pool: six slots, switched on and off, never created mid-game.
   const wolves = [];
-  for (let i = 0; i < MAX_WOLVES; i += 1) {
+  for (let i = 0; i < POOLS.wolves; i += 1) {
     wolves.push({ active: false, x: 0, hp: WOLF.hp, state: 'approach', biteTimer: 0, anim: 0, chewTarget: null, side: 1, patience: 0 });
   }
+  // The campfire and wall pools: a build takes a free slot, a burnt wall frees one.
   const fires = [];
+  for (let i = 0; i < POOLS.fires; i += 1) fires.push({ active: false, x: 0 });
   const walls = [];
-  const floats = [];
+  for (let i = 0; i < POOLS.walls; i += 1) walls.push({ active: false, x: 0, hp: BUILD.wall.hp, maxHp: BUILD.wall.hp });
+  // The particle and floating-text pools, with a cursor each so a spawn scans from
+  // where the last one left off instead of from the start every time.
   const particles = [];
+  for (let i = 0; i < POOLS.particles; i += 1) {
+    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, kind: 'chip', seed: 0 });
+  }
+  const floats = [];
+  for (let i = 0; i < POOLS.floats; i += 1) {
+    floats.push({ active: false, x: 0, y: 0, text: '', color: '#f7ead0', life: 0 });
+  }
+  let particleCursor = 0;
+  let floatCursor = 0;
   // Star positions, fixed per seed so the night sky never shimmers between frames.
   const stars = [];
   for (let i = 0; i < 90; i += 1) stars.push({ x: random() * FIELD.width, y: random() * 300, r: 0.6 + random() * 1.4, tw: random() * Math.PI * 2 });
@@ -68,7 +83,7 @@ export function createWorld(random) {
     inv: { wood: 0, stone: 0, berries: 0, torch: 0 },
     selected: 0, score: 0, gathered: 0, wolvesDriven: 0,
     cause: '', elapsed: 0, nightSpawned: 0, spawnTimer: 0, lastDamage: '',
-    leafTimer: 0, phase: 'day',
+    leafTimer: 0, fireflyTimer: 0, fireflies: 0, phase: 'day',
   };
 
   function phaseAt(t) {
@@ -86,14 +101,50 @@ export function createWorld(random) {
     return 1 - (t - 62) / 4;
   }
 
+  /** Take a free float slot, or reuse the oldest one when the pool is full. */
   function addFloat(x, y, text, color) {
-    if (floats.length >= MAX_FLOATS) floats.shift();
-    floats.push({ x, y, text, color: color || '#f7ead0', life: 1.4 });
+    let slot = null;
+    for (let i = 0; i < POOLS.floats; i += 1) {
+      floatCursor = (floatCursor + 1) % POOLS.floats;
+      if (!floats[floatCursor].active) { slot = floats[floatCursor]; break; }
+    }
+    if (!slot) slot = floats[floatCursor];
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.text = text;
+    slot.color = color || '#f7ead0';
+    slot.life = 1.4;
   }
 
+  /** Take a free particle slot, or reuse the oldest one when the pool is full. */
   function addParticle(x, y, vx, vy, life, kind) {
-    if (particles.length >= MAX_PARTICLES) particles.shift();
-    particles.push({ x, y, vx, vy, life, maxLife: life, kind });
+    let slot = null;
+    for (let i = 0; i < POOLS.particles; i += 1) {
+      particleCursor = (particleCursor + 1) % POOLS.particles;
+      if (!particles[particleCursor].active) { slot = particles[particleCursor]; break; }
+    }
+    if (!slot) slot = particles[particleCursor];
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.vx = vx;
+    slot.vy = vy;
+    slot.life = life;
+    slot.maxLife = life;
+    slot.kind = kind;
+    slot.seed = random() * Math.PI * 2;
+  }
+
+  function freeSlot(pool) {
+    for (const slot of pool) if (!slot.active) return slot;
+    return null;
+  }
+
+  function activeCount(pool) {
+    let n = 0;
+    for (const slot of pool) if (slot.active) n += 1;
+    return n;
   }
 
   function nearestNode() {
@@ -110,17 +161,25 @@ export function createWorld(random) {
     return best;
   }
 
+  /** The lit campfire nearest to x, or null when none burns. */
   function nearestFire(x) {
     let best = null;
     let bestDist = Infinity;
     for (const fire of fires) {
+      if (!fire.active) continue;
       const d = Math.abs(fire.x - x);
       if (d < bestDist) {
         bestDist = d;
         best = fire;
       }
     }
-    return best === null ? null : { fire: best, dist: bestDist };
+    return best;
+  }
+
+  /** How far the nearest lit campfire is from x; Infinity when none burns. */
+  function nearestFireDistance(x) {
+    const fire = nearestFire(x);
+    return fire ? Math.abs(fire.x - x) : Infinity;
   }
 
   function freeWolf() {
@@ -161,10 +220,10 @@ export function createWorld(random) {
       node.alive = true;
     }
     for (const wolf of wolves) wolf.active = false;
-    fires.length = 0;
-    walls.length = 0;
-    floats.length = 0;
-    particles.length = 0;
+    for (const fire of fires) fire.active = false;
+    for (const wall of walls) wall.active = false;
+    for (const float of floats) float.active = false;
+    for (const p of particles) p.active = false;
     state.day = 1;
     state.time = 0;
     state.health = PLAYER.maxHealth;
@@ -180,7 +239,58 @@ export function createWorld(random) {
     state.spawnTimer = 0;
     state.lastDamage = '';
     state.leafTimer = 0;
+    state.fireflyTimer = 0;
+    state.fireflies = 0;
     state.phase = 'day';
+  }
+
+  /** Put every fire out and pull every wall down (the end scene stands defenceless). */
+  function clearBuilds() {
+    for (const fire of fires) fire.active = false;
+    for (const wall of walls) wall.active = false;
+  }
+
+  // ---- collision: one small function per pair, so the wolf loop reads as a list ----
+
+  /** The axe swing: every wolf in front of the player inside the swing arc is hit. */
+  function swingHits() {
+    let down = 0;
+    for (const wolf of wolves) {
+      if (!wolf.active) continue;
+      const dx = wolf.x - player.x;
+      if ((Math.sign(dx) === player.facing || Math.abs(dx) < 20) && Math.abs(dx) < PLAYER.swingRange) {
+        wolf.hp -= 1;
+        wolf.x += player.facing * 46;
+        if (wolf.hp <= 0) {
+          wolf.active = false;
+          state.wolvesDriven += 1;
+          state.score += SCORE.perWolf;
+          down += 1;
+          addFloat(wolf.x, FIELD.groundY - 90, 'Wolf driven off! +25', '#ffd66b');
+        }
+      }
+    }
+    return down;
+  }
+
+  /** The wall in this wolf's path, if it is about to walk into one. */
+  function wallInPath(wolf, dx) {
+    for (const wall of walls) {
+      if (!wall.active) continue;
+      if (Math.abs(wall.x - wolf.x) < 34 && Math.sign(wall.x - wolf.x) === Math.sign(dx)) return wall;
+    }
+    return null;
+  }
+
+  /** A wolf's bite: health down, the player knocked away from it, brief mercy. */
+  function wolfBite(wolf, dx) {
+    state.health -= WOLF.bite;
+    state.lastDamage = 'wolf';
+    player.invulnerable = PLAYER.invulnerable;
+    player.x = clamp(player.x + Math.sign(dx) * 36, 50, FIELD.width - 50);
+    wolf.x += dx > 0 ? -70 : 70;
+    wolf.biteTimer = WOLF.biteCooldown;
+    return EVENT_HIT;
   }
 
   /**
@@ -275,23 +385,7 @@ export function createWorld(random) {
       player.swingTimer = PLAYER.swingCooldown;
       player.swingAnim = 0.28;
       events |= EVENT_CHOP;
-      for (const wolf of wolves) {
-        if (!wolf.active) continue;
-        const dx = wolf.x - player.x;
-        if (Math.sign(dx) === player.facing || Math.abs(dx) < 20) {
-          if (Math.abs(dx) < PLAYER.swingRange) {
-            wolf.hp -= 1;
-            wolf.x += player.facing * 46;
-            if (wolf.hp <= 0) {
-              wolf.active = false;
-              state.wolvesDriven += 1;
-              state.score += SCORE.perWolf;
-              events |= EVENT_WOLF_DOWN;
-              addFloat(wolf.x, FIELD.groundY - 90, 'Wolf driven off! +25', '#ffd66b');
-            }
-          }
-        }
-      }
+      if (swingHits() > 0) events |= EVENT_WOLF_DOWN;
     }
 
     // Use the selected inventory slot.
@@ -332,14 +426,16 @@ export function createWorld(random) {
 
     // Build a campfire: 5 wood + 3 stone, at the player's feet.
     if (input.buildFire) {
-      if (fires.length >= BUILD.campfire.max) {
+      const slot = freeSlot(fires);
+      if (!slot) {
         addFloat(player.x, FIELD.groundY - 100, 'No room for another fire', '#c9b48f');
       } else if (state.inv.wood < BUILD.campfire.wood || state.inv.stone < BUILD.campfire.stone) {
         addFloat(player.x, FIELD.groundY - 100, 'Campfire needs 5 wood + 3 stone', '#c9b48f');
       } else {
         state.inv.wood -= BUILD.campfire.wood;
         state.inv.stone -= BUILD.campfire.stone;
-        fires.push({ x: clamp(player.x, 90, FIELD.width - 90), lit: true });
+        slot.active = true;
+        slot.x = clamp(player.x, 90, FIELD.width - 90);
         state.score += SCORE.perBuild;
         events |= EVENT_BUILD;
         addFloat(player.x, FIELD.groundY - 110, 'Campfire built — wolves fear the light', '#ffd66b');
@@ -348,13 +444,17 @@ export function createWorld(random) {
 
     // Build a wooden wall: 4 wood, blocks wolves until they chew through it.
     if (input.buildWall) {
-      if (walls.length >= BUILD.wall.max) {
+      const slot = freeSlot(walls);
+      if (!slot) {
         addFloat(player.x, FIELD.groundY - 100, 'No room for another wall', '#c9b48f');
       } else if (state.inv.wood < BUILD.wall.wood) {
         addFloat(player.x, FIELD.groundY - 100, 'A wall needs 4 wood', '#c9b48f');
       } else {
         state.inv.wood -= BUILD.wall.wood;
-        walls.push({ x: clamp(player.x + player.facing * 52, 70, FIELD.width - 70), hp: BUILD.wall.hp, maxHp: BUILD.wall.hp });
+        slot.active = true;
+        slot.x = clamp(player.x + player.facing * 52, 70, FIELD.width - 70);
+        slot.hp = BUILD.wall.hp;
+        slot.maxHp = BUILD.wall.hp;
         state.score += SCORE.perBuild;
         events |= EVENT_BUILD;
         addFloat(player.x, FIELD.groundY - 110, 'Wall raised', '#ffd66b');
@@ -385,8 +485,8 @@ export function createWorld(random) {
       if (wolf.biteTimer > 0) wolf.biteTimer -= dt;
       const dx = player.x - wolf.x;
       const dist = Math.abs(dx);
-      const nearFire = nearestFire(wolf.x);
-      const inFirelight = nearFire && nearFire.dist < BUILD.campfire.lightRadius;
+      const fire = nearestFire(wolf.x);
+      const inFirelight = fire && Math.abs(fire.x - wolf.x) < BUILD.campfire.lightRadius;
       if (wolf.state === 'flee') {
         wolf.x += (dx > 0 ? -1 : 1) * WOLF.speed * 1.4 * dt;
         if (wolf.x < -60 || wolf.x > FIELD.width + 60) wolf.active = false;
@@ -407,7 +507,7 @@ export function createWorld(random) {
         if (wolf.patience <= 0) {
           wolf.state = 'lunge';
         } else {
-          const edge = nearFire.fire.x + (dx > 0 ? 1 : -1) * BUILD.campfire.lightRadius;
+          const edge = fire.x + (dx > 0 ? 1 : -1) * BUILD.campfire.lightRadius;
           const toEdge = edge - wolf.x;
           if (Math.abs(toEdge) > 6) wolf.x += Math.sign(toEdge) * WOLF.speed * 0.5 * dt;
           continue;
@@ -417,24 +517,15 @@ export function createWorld(random) {
         const speed = WOLF.speed + WOLF.speedPerNight * (state.day - 1);
         wolf.x += Math.sign(dx) * speed * 1.9 * dt;
         if (dist < 42 && player.invulnerable <= 0 && !harmless && wolf.biteTimer <= 0) {
-          state.health -= WOLF.bite;
-          state.lastDamage = 'wolf';
-          player.invulnerable = PLAYER.invulnerable;
-          player.x = clamp(player.x + (dx > 0 ? 1 : -1) * 36, 50, FIELD.width - 50);
-          wolf.x += dx > 0 ? -70 : 70;
-          wolf.biteTimer = WOLF.biteCooldown;
+          events |= wolfBite(wolf, dx);
           wolf.state = 'pace';
-          events |= EVENT_HIT;
         } else if (dist > 340) {
           wolf.state = 'approach';
         }
         continue;
       }
       // A wall in the way: stop and chew it.
-      let wall = null;
-      for (const w of walls) {
-        if (Math.abs(w.x - wolf.x) < 34 && Math.sign(w.x - wolf.x) === Math.sign(dx)) { wall = w; break; }
-      }
+      const wall = wallInPath(wolf, dx);
       if (wall) {
         wolf.state = 'chew';
         wolf.chewTarget = wall;
@@ -442,7 +533,7 @@ export function createWorld(random) {
           wolf.biteTimer = WOLF.biteCooldown;
           wall.hp -= 1;
           if (wall.hp <= 0) {
-            walls.splice(walls.indexOf(wall), 1);
+            wall.active = false;
             addFloat(wall.x, FIELD.groundY - 110, 'A wall was chewed through!', '#ff5a4e');
             wolf.state = 'approach';
             wolf.chewTarget = null;
@@ -454,42 +545,48 @@ export function createWorld(random) {
       const speed = WOLF.speed + WOLF.speedPerNight * (state.day - 1);
       wolf.x += Math.sign(dx) * speed * dt;
       if (dist < 42 && player.invulnerable <= 0 && !harmless) {
-        state.health -= WOLF.bite;
-        state.lastDamage = 'wolf';
-        player.invulnerable = PLAYER.invulnerable;
-        player.x = clamp(player.x + (dx > 0 ? -1 : 1) * -36, 50, FIELD.width - 50);
-        wolf.x += dx > 0 ? -70 : 70;
-        wolf.biteTimer = WOLF.biteCooldown;
-        events |= EVENT_HIT;
+        events |= wolfBite(wolf, dx);
       }
     }
 
-    // Campfire embers and drifting autumn leaves.
+    // Campfire embers.
     for (const fire of fires) {
+      if (!fire.active) continue;
       if (random() < dt * 14) {
         addParticle(fire.x + (random() - 0.5) * 26, FIELD.groundY - 26, (random() - 0.5) * 14, -34 - random() * 30, 0.9 + random() * 0.6, 'ember');
       }
     }
+    // Weather: leaves drift down by day, fireflies rise at night.
     if (state.phase === 'day') {
       state.leafTimer -= dt;
       if (state.leafTimer <= 0) {
-        state.leafTimer = 0.5 + random() * 0.8;
+        state.leafTimer = WEATHER.leafEvery * (0.6 + random() * 0.8);
         addParticle(random() * FIELD.width, -10, -14 - random() * 20, 26 + random() * 22, 9, 'leaf');
       }
     }
-    for (let i = particles.length - 1; i >= 0; i -= 1) {
-      const p = particles[i];
+    if (state.phase === 'night') {
+      state.fireflies = 0;
+      for (const p of particles) if (p.active && p.kind === 'firefly') state.fireflies += 1;
+      state.fireflyTimer -= dt;
+      if (state.fireflyTimer <= 0 && state.fireflies < WEATHER.fireflyCount) {
+        state.fireflyTimer = WEATHER.fireflyEvery;
+        addParticle(60 + random() * (FIELD.width - 120), 120 + random() * 380, (random() - 0.5) * 16, (random() - 0.5) * 10, 6 + random() * 4, 'firefly');
+      }
+    }
+    for (const p of particles) {
+      if (!p.active) continue;
       p.life -= dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       if (p.kind === 'leaf') p.x += Math.sin(state.elapsed * 2 + p.y * 0.02) * 12 * dt;
-      if (p.life <= 0 || p.y > FIELD.height + 20) particles.splice(i, 1);
+      if (p.kind === 'firefly') p.y += Math.sin(state.elapsed * 1.5 + p.seed) * 8 * dt;
+      if (p.life <= 0 || p.y > FIELD.height + 20) p.active = false;
     }
-    for (let i = floats.length - 1; i >= 0; i -= 1) {
-      const f = floats[i];
+    for (const f of floats) {
+      if (!f.active) continue;
       f.life -= dt;
       f.y -= 26 * dt;
-      if (f.life <= 0) floats.splice(i, 1);
+      if (f.life <= 0) f.active = false;
     }
 
     if (state.health <= 0 && !harmless) {
@@ -503,8 +600,12 @@ export function createWorld(random) {
   reset();
   return {
     state, reset, step, darkness, phaseAt,
-    spawnWolf,
+    spawnWolf, clearBuilds, nearestFireDistance,
     /** The wolves due tonight, for the HUD's night warning. */
     wolvesTonight,
+    /** How many campfires burn right now. */
+    fireCount() {
+      return activeCount(fires);
+    },
   };
 }

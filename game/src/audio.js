@@ -1,23 +1,34 @@
 // Sound only: every effect is synthesised with WebAudio, no audio files, nothing loaded
 // over the network. The context is created on the first user gesture, so the title screen
-// stays silent until the player starts; a mute toggle silences everything.
+// stays silent until the player starts; a mute toggle silences everything. A low wind
+// loop — looped filtered noise, quieter at night — runs underneath once unlocked, so the
+// forest has a sound of its own instead of silence between effects.
 export function createAudio() {
   let ctx = null;
   let muted = false;
+  let master = null;
   let crackleGain = null;
   let crackleTimer = null;
+  let windGain = null;
+  let windStarted = false;
 
+  /** The AudioContext exists only after a gesture calls unlock(); before that, silence. */
   function ensure() {
     if (ctx) return ctx;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
     ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 1;
+    master.connect(ctx.destination);
     return ctx;
   }
 
   function unlock() {
     const c = ensure();
-    if (c && c.state === 'suspended') c.resume();
+    if (!c) return;
+    if (c.state === 'suspended') c.resume();
+    startWind();
   }
 
   function tone(freq, dur, type, vol, slideTo) {
@@ -32,7 +43,7 @@ export function createAudio() {
     if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
     gain.gain.setValueAtTime(vol, t);
     gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(gain).connect(c.destination);
+    osc.connect(gain).connect(master);
     osc.start(t);
     osc.stop(t + dur + 0.02);
   }
@@ -54,18 +65,49 @@ export function createAudio() {
     const gain = c.createGain();
     gain.gain.setValueAtTime(vol, t);
     gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(filter).connect(gain).connect(c.destination);
+    src.connect(filter).connect(gain).connect(master);
     src.start(t);
+  }
+
+  /** The wind: two seconds of noise, looped through a low filter, barely there. */
+  function startWind() {
+    if (windStarted || !ctx) return;
+    windStarted = true;
+    const len = ctx.sampleRate * 2;
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i += 1) {
+      // Brown-ish noise: each sample leans on the last, so it breathes instead of hissing.
+      last = (last + (Math.random() * 2 - 1) * 0.02) * 0.998;
+      data[i] = last * 3;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 320;
+    windGain = ctx.createGain();
+    windGain.gain.value = muted ? 0 : 0.035;
+    src.connect(filter).connect(windGain).connect(master);
+    src.start();
   }
 
   return {
     unlock,
     setMuted(value) {
       muted = value;
+      if (master) master.gain.value = muted ? 0 : 1;
+      if (windGain) windGain.gain.value = muted ? 0 : 0.035;
       if (crackleGain) crackleGain.gain.value = muted ? 0 : 0.05;
     },
     isMuted() {
       return muted;
+    },
+    /** Wind follows the clock: a breeze by day, almost still at night. */
+    setWind(phase) {
+      if (windGain && !muted) windGain.gain.value = phase === 'night' ? 0.012 : 0.035;
     },
     /** Axe hitting wood or stone: a woody thock. */
     chop() {
@@ -95,6 +137,11 @@ export function createAudio() {
       tone(70, 0.6, 'sawtooth', 0.16, 55);
       tone(105, 0.5, 'sawtooth', 0.1, 80);
     },
+    /** A distant howl at nightfall: one long note sliding down. */
+    howl() {
+      tone(620, 1.1, 'sine', 0.1, 380);
+      tone(930, 0.9, 'sine', 0.05, 620);
+    },
     /** Building: a wooden knock, twice. */
     build() {
       tone(180, 0.1, 'triangle', 0.3, 120);
@@ -106,13 +153,14 @@ export function createAudio() {
     },
     /** Fire crackle: random pops while any campfire burns; call with how close the fire is. */
     crackle(strength) {
-      if (muted) return;
-      const c = ensure();
-      if (!c) return;
+      // Never create the context here: crackle runs every step, and the context
+      // exists only after a gesture called unlock(). Before that, silence.
+      if (muted || !ctx) return;
+      const c = ctx;
       if (!crackleGain) {
         crackleGain = c.createGain();
         crackleGain.gain.value = 0.05;
-        crackleGain.connect(c.destination);
+        crackleGain.connect(master);
         crackleTimer = setInterval(() => {
           if (muted || !crackleGain) return;
           if (Math.random() < 0.5) noise(0.05, 0.12 + Math.random() * 0.2, 3000);

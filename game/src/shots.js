@@ -1,8 +1,9 @@
-// The screenshot scenes behind ?shot=start|play|night|end. Each one plays the real rules
-// forward from a fresh world for a fixed number of steps, steered by a simple autopilot
-// (gather from the nearest node, build a campfire when it can, eat when hungry, swing at
-// any wolf close enough, light a torch at night), so the frame is what a real game looks
-// like and the same seed always gives the same frame.
+// The screenshot scenes behind ?shot=start|play|night|end, and the phase staging behind
+// ?state=day|dusk|night. Each one plays the real rules forward from a fresh world for a
+// fixed number of steps, steered by a simple autopilot (gather from the nearest node,
+// build a campfire when it can, eat when hungry, swing at any wolf close enough, light
+// a torch at night), so the frame is what a real game looks like and the same seed
+// always gives the same frame.
 import { DAY_LENGTH, FIELD, STEP } from './config.js';
 import { EVENT_OVER } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
@@ -47,7 +48,7 @@ function autopilot(world, fight) {
     input.craftTorch = true;
   }
   // Enough for a campfire and none yet: build one where we stand.
-  if (state.fires.length === 0 && state.inv.wood >= 5 && state.inv.stone >= 3) {
+  if (world.fireCount() === 0 && state.inv.wood >= 5 && state.inv.stone >= 3) {
     input.buildFire = true;
     return input;
   }
@@ -104,8 +105,7 @@ export function stageShot(name, world) {
   runFor(world, DAY_LENGTH + 10, true);
   const state = world.state;
   state.health = 10;
-  state.fires.length = 0;
-  state.walls.length = 0;
+  world.clearBuilds();
   for (let i = 0; i < 3; i += 1) world.spawnWolf();
   for (let i = 0; i < END_LIMIT_SECONDS / STEP; i += 1) {
     if (world.step(STEP, emptyInput(), false) & EVENT_OVER) break;
@@ -115,4 +115,25 @@ export function stageShot(name, world) {
     state.cause = 'wolves';
   }
   return { screen: SCREEN_OVER, best: world.state.score };
+}
+
+/**
+ * Stage one phase of the day alone, for the ?state= switcher: day plays the opening
+ * like the play scene, dusk stops mid-sunset with the night warning up, night plays
+ * into the second night with wolves on screen.
+ */
+export function stagePhase(name, world) {
+  world.reset();
+  if (name === 'dusk') {
+    runFor(world, 42, true);
+    return { screen: SCREEN_PLAY, best: world.state.score };
+  }
+  if (name === 'night') {
+    runFor(world, DAY_LENGTH + 52, true);
+    for (let i = 0; i < 2; i += 1) world.spawnWolf();
+    for (let i = 0; i < 2 / STEP; i += 1) world.step(STEP, autopilot(world, true), false);
+    return { screen: SCREEN_PLAY, best: world.state.score };
+  }
+  runFor(world, PLAY_SECONDS, true);
+  return { screen: SCREEN_PLAY, best: world.state.score };
 }

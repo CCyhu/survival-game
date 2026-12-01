@@ -1,13 +1,16 @@
-// Emberwood Survival, a best-survival-game-01 entry (Node 22, standard library only):
-// a 2D canvas survival game in an autumn forest — gather wood, stone and berries by
-// day, build campfires and walls before dusk, and keep the wolves back at night while
-// hunger drains and days get harder. The game is this directory's game/ folder, plain
-// static files a desktop browser loads offline (game/index.html and its ES modules, no
-// library and no network request), and this program hands it in: it copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the
-// summary the judge reads, with the vendored make.fun library. The 3 or 4 screenshots
-// in screenshots/ (the first by name is the cover) are real renders of the game's own
-// code, staged by game/src/shots.js.
+// Emberwood Survival, rebuilt for the best-survival-game-01 bounty (Node 22, standard
+// library only): a 2D canvas survival game in an autumn forest — gather wood, stone and
+// berries by day, build campfires and walls before dusk, and keep the wolves back at
+// night while hunger drains and each dawn gets harder. This rebuild keeps that game and
+// rebuilds how it runs: a fixed-step loop, pooled particles, pre-rendered backgrounds,
+// an explicit state table for its screens and phases, and a HUD whose meters, banner
+// and named inventory slots read at a glance. The game is this directory's game/
+// folder, plain static files a desktop browser loads offline (game/index.html and its
+// ES modules, no library and no network request), and this program hands it in: it
+// copies game/ and screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored make.fun
+// library. The 3 or 4 screenshots in screenshots/ (the first by name is the cover)
+// are real renders of the game's own code, staged by game/src/shots.js.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:

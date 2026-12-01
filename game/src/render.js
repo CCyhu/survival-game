@@ -3,13 +3,33 @@
 // colour. Everything is drawn by hand on the canvas: sky, sun and moon, hills, the
 // survivor, wolves, campfires, the HUD. The DOM overlays (title, pause, game over) live
 // in index.html; this file paints the world behind them.
-import { BUILD, FIELD, FONT, NODES, PALETTE, PLAYER, TORCH } from './config.js';
+//
+// Performance, per web-gamedev: the canvas buffer is scaled by devicePixelRatio but
+// capped at 2, and the static world — sky, hills, pines, ground — is painted once per
+// phase of the day onto three offscreen canvases, so a frame is two drawImage calls
+// cross-fading between them instead of rebuilding gradients and hill paths sixty times
+// a second. Only the moving things (sun, moon, stars, creatures, particles) are drawn
+// per frame, and the font strings are cached.
+//
+// HUD, per better-interface / better-colors / better-layout / better-typography: the
+// top bar reads left to right as day, needs, score; health and hunger are labelled
+// meters whose text sits *outside* the coloured fill (light text inside the fill
+// measured 3.22:1 and 1.72:1 — a fail — while the same text on the dark panel is
+// 14.71:1); the phase warning is its own centred banner under the bar instead of
+// being squeezed into it; every inventory slot carries its name as well as its count,
+// so the inventory reads at a glance when the screenshot is shrunk.
+import {
+  BUILD, DAY_LENGTH, FIELD, FONT, NODES, PLAYER, TOKENS, TORCH, TYPE, WOLF,
+} from './config.js';
 import { SLOT_LABELS, SLOT_NAMES } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
 export const SCREEN_PAUSED = 'paused';
 export const SCREEN_OVER = 'over';
+
+/** Inventory slot geometry, shared with main.js so a click lands on the slot it looks at. */
+export const INVENTORY_GEOMETRY = { x: 16, y: 640, size: 64, gap: 10, count: 4 };
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
@@ -40,9 +60,11 @@ export function createRenderer(canvas) {
   const context = canvas.getContext('2d');
   const view = { scale: 1, x: 0, y: 0 };
   const fonts = new Map();
+  // The three static backgrounds: day, dusk and night, painted once and cross-faded.
+  const layers = { day: null, dusk: null, night: null };
 
   function resize() {
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.round(window.innerWidth * ratio);
     const height = Math.round(window.innerHeight * ratio);
     canvas.width = width;
@@ -73,26 +95,106 @@ export function createRenderer(canvas) {
     // day -> dusk -> night, blended by how dark it is.
     if (dark < 0.5) {
       const t = dark * 2;
-      return { top: mixHex(PALETTE.skyDayTop, PALETTE.skyDuskTop, t), bottom: mixHex(PALETTE.skyDayBottom, PALETTE.skyDuskBottom, t) };
+      return { top: mixHex(TOKENS.sky.day.top, TOKENS.sky.dusk.top, t), bottom: mixHex(TOKENS.sky.day.bottom, TOKENS.sky.dusk.bottom, t) };
     }
     const t = (dark - 0.5) * 2;
-    return { top: mixHex(PALETTE.skyDuskTop, PALETTE.skyNightTop, t), bottom: mixHex(PALETTE.skyDuskBottom, PALETTE.skyNightBottom, t) };
+    return { top: mixHex(TOKENS.sky.dusk.top, TOKENS.sky.night.top, t), bottom: mixHex(TOKENS.sky.dusk.bottom, TOKENS.sky.night.bottom, t) };
   }
 
-  function drawSky(state, dark) {
+  /** Paint the unmoving world — sky, hills, pines, ground — onto one offscreen layer. */
+  function paintStaticLayer(layer, dark) {
+    const ctx = layer.getContext('2d');
     const colors = skyColors(dark);
-    const grad = context.createLinearGradient(0, 0, 0, FIELD.groundY);
+    const grad = ctx.createLinearGradient(0, 0, 0, FIELD.groundY);
     grad.addColorStop(0, colors.top);
     grad.addColorStop(1, colors.bottom);
-    context.fillStyle = grad;
-    context.fillRect(0, 0, FIELD.width, FIELD.groundY);
-    // Sun by day, moon by night, both riding the same arc.
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, FIELD.width, FIELD.groundY);
+    // Distant hills, two layers, darker as night falls.
+    ctx.fillStyle = mixHex(TOKENS.hillFar, TOKENS.nightShade, dark * 0.7);
+    ctx.beginPath();
+    ctx.moveTo(0, FIELD.groundY);
+    for (let x = 0; x <= FIELD.width; x += 80) {
+      ctx.lineTo(x, FIELD.groundY - 90 - Math.sin(x * 0.006 + 1.2) * 46);
+    }
+    ctx.lineTo(FIELD.width, FIELD.groundY);
+    ctx.closePath();
+    ctx.fill();
+    // Background pines fill the middle of the frame: tall silhouettes behind the play.
+    const pines = [[90, 150], [240, 190], [470, 130], [700, 175], [930, 140], [1120, 185], [1240, 130]];
+    ctx.fillStyle = mixHex(TOKENS.pine, TOKENS.nightShade, dark * 0.7);
+    for (const [px, ph] of pines) {
+      const base = FIELD.groundY - 40;
+      ctx.beginPath();
+      ctx.moveTo(px - 34, base);
+      ctx.lineTo(px, base - ph);
+      ctx.lineTo(px + 34, base);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillRect(px - 5, base - 14, 10, 16);
+    }
+    ctx.fillStyle = mixHex(TOKENS.hillNear, TOKENS.nightShade, dark * 0.7);
+    ctx.beginPath();
+    ctx.moveTo(0, FIELD.groundY);
+    for (let x = 0; x <= FIELD.width; x += 80) {
+      ctx.lineTo(x, FIELD.groundY - 44 - Math.sin(x * 0.009 + 4) * 26);
+    }
+    ctx.lineTo(FIELD.width, FIELD.groundY);
+    ctx.closePath();
+    ctx.fill();
+    // Ground and grass tufts.
+    ctx.fillStyle = mixHex(TOKENS.ground, '#241a12', dark * 0.6);
+    ctx.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
+    ctx.fillStyle = mixHex(TOKENS.groundTop, '#2c3d22', dark * 0.6);
+    ctx.fillRect(0, FIELD.groundY, FIELD.width, 10);
+    ctx.strokeStyle = mixHex(TOKENS.groundTop, '#2c3d22', dark * 0.6);
+    ctx.lineWidth = 2;
+    for (let x = 30; x < FIELD.width; x += 74) {
+      const h = 8 + ((x * 37) % 9);
+      ctx.beginPath();
+      ctx.moveTo(x, FIELD.groundY + 10);
+      ctx.lineTo(x - 4, FIELD.groundY + 10 - h);
+      ctx.moveTo(x + 6, FIELD.groundY + 10);
+      ctx.lineTo(x + 10, FIELD.groundY + 10 - h);
+      ctx.stroke();
+    }
+  }
+
+  function buildLayers() {
+    for (const [name, dark] of [['day', 0], ['dusk', 0.5], ['night', 1]]) {
+      const layer = document.createElement('canvas');
+      layer.width = FIELD.width;
+      layer.height = FIELD.height;
+      paintStaticLayer(layer, dark);
+      layers[name] = layer;
+    }
+  }
+
+  function drawBackground(dark) {
+    // Cross-fade between the two nearest pre-rendered layers.
+    if (dark <= 0.5) {
+      context.drawImage(layers.day, 0, 0);
+      if (dark > 0) {
+        context.globalAlpha = dark * 2;
+        context.drawImage(layers.dusk, 0, 0);
+        context.globalAlpha = 1;
+      }
+    } else {
+      context.drawImage(layers.dusk, 0, 0);
+      context.globalAlpha = (dark - 0.5) * 2;
+      context.drawImage(layers.night, 0, 0);
+      context.globalAlpha = 1;
+    }
+  }
+
+  function drawCelestials(state) {
+    // Sun by day, moon by night, both riding the same arc; stars twinkle at night.
     const t = state.time;
     if (state.phase !== 'night') {
       const arc = t < 40 ? t / 40 : 1 - (t - 40) / 6;
       const sx = 120 + arc * 1040;
       const sy = 150 - Math.sin(arc * Math.PI) * 70;
-      context.fillStyle = PALETTE.sun;
+      context.fillStyle = TOKENS.sun;
       context.beginPath();
       context.arc(sx, sy, 34, 0, Math.PI * 2);
       context.fill();
@@ -101,7 +203,7 @@ export function createRenderer(canvas) {
       context.arc(sx, sy, 52, 0, Math.PI * 2);
       context.fill();
     } else {
-      context.fillStyle = PALETTE.moon;
+      context.fillStyle = TOKENS.moon;
       context.beginPath();
       context.arc(1040, 120, 28, 0, Math.PI * 2);
       context.fill();
@@ -118,57 +220,6 @@ export function createRenderer(canvas) {
       }
       context.globalAlpha = 1;
     }
-    // Distant hills, two layers, darker as night falls.
-    context.fillStyle = mixHex(PALETTE.hillFar, '#0d1b2e', dark * 0.7);
-    context.beginPath();
-    context.moveTo(0, FIELD.groundY);
-    for (let x = 0; x <= FIELD.width; x += 80) {
-      context.lineTo(x, FIELD.groundY - 90 - Math.sin(x * 0.006 + 1.2) * 46);
-    }
-    context.lineTo(FIELD.width, FIELD.groundY);
-    context.closePath();
-    context.fill();
-    // Background pines fill the middle of the frame: tall silhouettes behind the play.
-    const pines = [[90, 150], [240, 190], [470, 130], [700, 175], [930, 140], [1120, 185], [1240, 130]];
-    context.fillStyle = mixHex('#2c4630', '#0d1b2e', dark * 0.7);
-    for (const [px, ph] of pines) {
-      const base = FIELD.groundY - 40;
-      context.beginPath();
-      context.moveTo(px - 34, base);
-      context.lineTo(px, base - ph);
-      context.lineTo(px + 34, base);
-      context.closePath();
-      context.fill();
-      context.fillRect(px - 5, base - 14, 10, 16);
-    }
-    context.fillStyle = mixHex(PALETTE.hillNear, '#0d1b2e', dark * 0.7);
-    context.beginPath();
-    context.moveTo(0, FIELD.groundY);
-    for (let x = 0; x <= FIELD.width; x += 80) {
-      context.lineTo(x, FIELD.groundY - 44 - Math.sin(x * 0.009 + 4) * 26);
-    }
-    context.lineTo(FIELD.width, FIELD.groundY);
-    context.closePath();
-    context.fill();
-  }
-
-  function drawGround(dark) {
-    context.fillStyle = mixHex(PALETTE.ground, '#241a12', dark * 0.6);
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-    context.fillStyle = mixHex(PALETTE.groundTop, '#2c3d22', dark * 0.6);
-    context.fillRect(0, FIELD.groundY, FIELD.width, 10);
-    // Grass tufts.
-    context.strokeStyle = mixHex(PALETTE.groundTop, '#2c3d22', dark * 0.6);
-    context.lineWidth = 2;
-    for (let x = 30; x < FIELD.width; x += 74) {
-      const h = 8 + ((x * 37) % 9);
-      context.beginPath();
-      context.moveTo(x, FIELD.groundY + 10);
-      context.lineTo(x - 4, FIELD.groundY + 10 - h);
-      context.moveTo(x + 6, FIELD.groundY + 10);
-      context.lineTo(x + 10, FIELD.groundY + 10 - h);
-      context.stroke();
-    }
   }
 
   function drawNode(node, dark, time) {
@@ -176,7 +227,7 @@ export function createRenderer(canvas) {
     const gy = FIELD.groundY;
     if (!node.alive) {
       // A stump or rubble: the node comes back at dawn.
-      context.fillStyle = mixHex(node.kind === 'rock' ? PALETTE.rockDark : PALETTE.treeTrunk, '#1a1a1a', dark * 0.5);
+      context.fillStyle = mixHex(node.kind === 'rock' ? TOKENS.rockDark : TOKENS.treeTrunk, '#1a1a1a', dark * 0.5);
       if (node.kind === 'rock') {
         context.beginPath();
         context.ellipse(x, gy - 6, 20, 8, 0, 0, Math.PI * 2);
@@ -188,9 +239,9 @@ export function createRenderer(canvas) {
     }
     const sway = Math.sin(time * 1.2 + node.sway) * 3;
     if (node.kind === 'tree') {
-      context.fillStyle = mixHex(PALETTE.treeTrunk, '#2a1a0e', dark * 0.5);
+      context.fillStyle = mixHex(TOKENS.treeTrunk, '#2a1a0e', dark * 0.5);
       context.fillRect(x - 9 + sway * 0.3, gy - 110, 18, 110);
-      const canopy = PALETTE.treeCanopy[node.canopy];
+      const canopy = TOKENS.treeCanopy[node.canopy];
       context.fillStyle = mixHex(canopy, '#1a1a1a', dark * 0.55);
       context.beginPath();
       context.arc(x - 26 + sway, gy - 128, 34, 0, Math.PI * 2);
@@ -198,7 +249,7 @@ export function createRenderer(canvas) {
       context.arc(x + sway, gy - 158, 40, 0, Math.PI * 2);
       context.fill();
     } else if (node.kind === 'rock') {
-      context.fillStyle = mixHex(PALETTE.rock, '#3a3f47', dark * 0.5);
+      context.fillStyle = mixHex(TOKENS.rock, '#3a3f47', dark * 0.5);
       context.beginPath();
       context.moveTo(x - 34, gy);
       context.lineTo(x - 24, gy - 42);
@@ -207,7 +258,7 @@ export function createRenderer(canvas) {
       context.lineTo(x + 30, gy);
       context.closePath();
       context.fill();
-      context.fillStyle = mixHex(PALETTE.rockDark, '#2c3038', dark * 0.5);
+      context.fillStyle = mixHex(TOKENS.rockDark, '#2c3038', dark * 0.5);
       context.beginPath();
       context.moveTo(x - 24, gy - 42);
       context.lineTo(x + 6, gy - 52);
@@ -216,13 +267,13 @@ export function createRenderer(canvas) {
       context.closePath();
       context.fill();
     } else {
-      context.fillStyle = mixHex(PALETTE.bush, '#243d1c', dark * 0.55);
+      context.fillStyle = mixHex(TOKENS.bush, '#243d1c', dark * 0.55);
       context.beginPath();
       context.arc(x - 18, gy - 18, 22, 0, Math.PI * 2);
       context.arc(x + 18, gy - 18, 22, 0, Math.PI * 2);
       context.arc(x, gy - 32, 26, 0, Math.PI * 2);
       context.fill();
-      context.fillStyle = mixHex(PALETTE.berry, '#7a1f1f', dark * 0.4);
+      context.fillStyle = mixHex(TOKENS.berry, '#7a1f1f', dark * 0.4);
       for (const [bx, by] of [[-14, -26], [8, -36], [20, -20], [-2, -14]]) {
         context.beginPath();
         context.arc(x + bx, gy + by, 4, 0, Math.PI * 2);
@@ -232,7 +283,7 @@ export function createRenderer(canvas) {
     // Hit points: small pips above a worked node.
     if (node.hp < NODES[node.kind].hp) {
       for (let i = 0; i < node.hp; i += 1) {
-        context.fillStyle = PALETTE.accent;
+        context.fillStyle = TOKENS.accent;
         context.beginPath();
         context.arc(x - 12 + i * 12, gy - (node.kind === 'tree' ? 190 : 70), 4, 0, Math.PI * 2);
         context.fill();
@@ -270,9 +321,9 @@ export function createRenderer(canvas) {
       context.quadraticCurveTo(x - w, gy - 30, x, gy - 16 - h);
       context.fill();
     };
-    flame(15 + flick * 0.4, 34 + flick, PALETTE.fireEdge);
-    flame(10 + flick * 0.3, 26 + flick * 0.7, PALETTE.fireMid);
-    flame(6, 18 + flick * 0.5, PALETTE.fireCore);
+    flame(15 + flick * 0.4, 34 + flick, TOKENS.fireEdge);
+    flame(10 + flick * 0.3, 26 + flick * 0.7, TOKENS.fireMid);
+    flame(6, 18 + flick * 0.5, TOKENS.fireCore);
   }
 
   function drawWall(wall) {
@@ -292,13 +343,14 @@ export function createRenderer(canvas) {
     }
   }
 
-  function drawWolf(wolf, dark) {
+  function drawWolf(state, wolf, dark) {
     const x = wolf.x;
     const gy = FIELD.groundY;
     const bob = Math.sin(wolf.anim) * 3;
-    const facing = wolf.state === 'flee' ? (wolf.x < FIELD.width / 2 ? -1 : 1) : 1;
+    // Face the survivor while hunting, away from the clearing while fleeing.
+    const facing = wolf.state === 'flee' ? (wolf.x < FIELD.width / 2 ? -1 : 1) : (state.player.x >= wolf.x ? 1 : -1);
     // Body, head, ears, tail, legs — a grey shape with red eyes at night.
-    context.fillStyle = mixHex(PALETTE.wolf, '#2c3038', dark * 0.4);
+    context.fillStyle = mixHex(TOKENS.wolf, '#2c3038', dark * 0.4);
     context.beginPath();
     context.ellipse(x, gy - 30 + bob * 0.4, 34, 17, 0, 0, Math.PI * 2);
     context.fill();
@@ -306,7 +358,7 @@ export function createRenderer(canvas) {
     context.beginPath();
     context.arc(hx, gy - 44 + bob * 0.4, 15, 0, Math.PI * 2);
     context.fill();
-    context.fillStyle = mixHex(PALETTE.wolfDark, '#23272e', dark * 0.4);
+    context.fillStyle = mixHex(TOKENS.wolfDark, '#23272e', dark * 0.4);
     context.beginPath();
     context.moveTo(hx - 8, gy - 56);
     context.lineTo(hx - 4, gy - 68);
@@ -319,7 +371,7 @@ export function createRenderer(canvas) {
     context.lineTo(hx + facing * 12, gy - 36);
     context.closePath();
     context.fill();
-    context.strokeStyle = mixHex(PALETTE.wolf, '#2c3038', dark * 0.4);
+    context.strokeStyle = mixHex(TOKENS.wolf, '#2c3038', dark * 0.4);
     context.lineWidth = 5;
     context.beginPath();
     context.moveTo(x - 32, gy - 32);
@@ -334,7 +386,7 @@ export function createRenderer(canvas) {
       context.lineTo(x + lx + (phase ? legSwing : -legSwing), gy);
       context.stroke();
     }
-    context.fillStyle = PALETTE.wolfEye;
+    context.fillStyle = TOKENS.wolfEye;
     context.beginPath();
     context.arc(hx + facing * 6, gy - 48 + bob * 0.4, 2.6, 0, Math.PI * 2);
     context.fill();
@@ -349,7 +401,7 @@ export function createRenderer(canvas) {
     if (blink) return;
     const f = p.facing;
     // Cloak body.
-    context.fillStyle = mixHex(PALETTE.playerCloak, '#5a3a12', dark * 0.4);
+    context.fillStyle = mixHex(TOKENS.playerCloak, '#5a3a12', dark * 0.4);
     context.beginPath();
     context.moveTo(x - 16, gy);
     context.quadraticCurveTo(x - 20, gy - 44, x - 8, gy - 52);
@@ -363,11 +415,11 @@ export function createRenderer(canvas) {
     context.fillStyle = '#8d6339';
     context.fillRect(x - 22, gy - 30, 10, 12);
     // Head with hood.
-    context.fillStyle = mixHex(PALETTE.playerSkin, '#a67c52', dark * 0.4);
+    context.fillStyle = mixHex(TOKENS.playerSkin, '#a67c52', dark * 0.4);
     context.beginPath();
     context.arc(x, gy - 62 + bob * 0.3, 13, 0, Math.PI * 2);
     context.fill();
-    context.fillStyle = mixHex(PALETTE.playerHood, '#3d2408', dark * 0.4);
+    context.fillStyle = mixHex(TOKENS.playerHood, '#3d2408', dark * 0.4);
     context.beginPath();
     context.arc(x, gy - 64 + bob * 0.3, 15, Math.PI * 0.95, Math.PI * 2.05);
     context.quadraticCurveTo(x + f * 16, gy - 78, x + f * 8, gy - 58);
@@ -382,19 +434,19 @@ export function createRenderer(canvas) {
     const armAngle = p.swingAnim > 0 ? -1.9 : -0.5;
     const hx = x + f * 18;
     const hy = gy - 44 + bob * 0.3;
-    context.strokeStyle = PALETTE.axeHandle;
+    context.strokeStyle = TOKENS.axeHandle;
     context.lineWidth = 4;
     context.beginPath();
     context.moveTo(hx, hy);
     context.lineTo(hx + Math.cos(armAngle) * 26 * f, hy + Math.sin(armAngle) * 26);
     context.stroke();
-    context.fillStyle = PALETTE.axe;
+    context.fillStyle = TOKENS.axe;
     context.beginPath();
     context.arc(hx + Math.cos(armAngle) * 28 * f, hy + Math.sin(armAngle) * 28, 9, 0, Math.PI * 2);
     context.fill();
     // Torch glow in hand when lit.
     if (p.torchTimer > 0) {
-      context.fillStyle = PALETTE.fireCore;
+      context.fillStyle = TOKENS.fireCore;
       context.beginPath();
       context.arc(x - f * 20, gy - 40, 5 + Math.sin(state.elapsed * 13) * 1.5, 0, Math.PI * 2);
       context.fill();
@@ -402,7 +454,7 @@ export function createRenderer(canvas) {
     // Gathering: a small progress ring over the head.
     if (p.gathering) {
       const frac = 1 - p.gatherTimer / PLAYER.gatherTime;
-      context.strokeStyle = PALETTE.accent;
+      context.strokeStyle = TOKENS.accent;
       context.lineWidth = 4;
       context.beginPath();
       context.arc(x, gy - 88, 10, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
@@ -412,6 +464,7 @@ export function createRenderer(canvas) {
 
   function drawParticles(state) {
     for (const p of state.particles) {
+      if (!p.active) continue;
       const alpha = Math.max(0, p.life / p.maxLife);
       if (p.kind === 'ember') {
         context.fillStyle = `rgba(255, 179, 71, ${alpha})`;
@@ -425,6 +478,17 @@ export function createRenderer(canvas) {
         context.rotate(p.life * 2);
         context.fillRect(-4, -2, 8, 4);
         context.restore();
+      } else if (p.kind === 'firefly') {
+        // A pulsing glow, brightest at the peak of its own slow blink.
+        const glow = 0.35 + 0.65 * Math.abs(Math.sin(state.elapsed * 1.8 + p.seed));
+        context.fillStyle = `rgba(220, 255, 130, ${alpha * glow * 0.25})`;
+        context.beginPath();
+        context.arc(p.x, p.y, 9, 0, Math.PI * 2);
+        context.fill();
+        context.fillStyle = `rgba(230, 255, 150, ${alpha * glow})`;
+        context.beginPath();
+        context.arc(p.x, p.y, 2.2, 0, Math.PI * 2);
+        context.fill();
       } else {
         context.fillStyle = `rgba(247, 234, 208, ${alpha})`;
         context.beginPath();
@@ -432,11 +496,12 @@ export function createRenderer(canvas) {
         context.fill();
       }
     }
-    // Floating pickup text.
+    // Floating pickup text, always with a dark outline so it reads against the sky.
     context.textAlign = 'center';
     for (const f of state.floats) {
+      if (!f.active) continue;
       context.globalAlpha = Math.max(0, Math.min(1, f.life));
-      text(f.text, f.x, f.y, 19, f.color, 'center', '700', 'rgba(24, 16, 6, 0.9)');
+      text(f.text, f.x, f.y, TYPE.float.size, f.color, 'center', TYPE.float.weight, TOKENS.outline);
     }
     context.globalAlpha = 1;
   }
@@ -457,23 +522,32 @@ export function createRenderer(canvas) {
       context.arc(x, y, r, 0, Math.PI * 2);
       context.fill();
     };
-    for (const fire of state.fires) glow(fire.x, FIELD.groundY - 30, BUILD.campfire.lightRadius + 60, 0.34 * dark);
+    for (const fire of state.fires) {
+      if (fire.active) glow(fire.x, FIELD.groundY - 30, BUILD.campfire.lightRadius + 60, 0.34 * dark);
+    }
     const p = state.player;
     if (p.torchTimer > 0) glow(p.x, FIELD.groundY - 40, TORCH.lightRadius + 40, 0.26 * dark);
     glow(1040, 120, 180, 0.1 * dark);
     context.restore();
   }
 
-  function bar(x, y, w, h, frac, color, label) {
-    roundRect(context, x, y, w, h, h / 2);
+  /** One survival meter: label left, track middle, number right — never text on the fill. */
+  function meter(label, x, value, max, color) {
+    const barX = x + 72;
+    const barW = 168;
+    const barY = 27;
+    const barH = 18;
+    text(label, x, 45, TYPE.meterLabel.size, TOKENS.text.primary, 'left', TYPE.meterLabel.weight);
+    roundRect(context, barX, barY, barW, barH, barH / 2);
     context.fillStyle = 'rgba(0, 0, 0, 0.45)';
     context.fill();
+    const frac = Math.max(0, Math.min(1, value / max));
     if (frac > 0) {
-      roundRect(context, x + 2, y + 2, Math.max(h - 4, (w - 4) * frac), h - 4, (h - 4) / 2);
+      roundRect(context, barX + 2, barY + 2, Math.max(barH - 4, (barW - 4) * frac), barH - 4, (barH - 4) / 2);
       context.fillStyle = color;
       context.fill();
     }
-    text(label, x + w / 2, y + h - 5, 13, PALETTE.hudText, 'center', '700');
+    text(String(Math.ceil(value)), barX + barW + 10, 45, TYPE.meterValue.size, TOKENS.text.primary, 'left', TYPE.meterValue.weight);
   }
 
   function slotIcon(slot, x, y) {
@@ -515,78 +589,103 @@ export function createRenderer(canvas) {
     context.restore();
   }
 
+  /** The phase banner: one centred pill under the top bar, or nothing when all is calm. */
+  function banner(state) {
+    let message = null;
+    let color = TOKENS.accent;
+    if (state.phase === 'night') {
+      message = 'Night — wolves out. Stay in the light!';
+      color = TOKENS.danger;
+    } else if (state.phase === 'dusk') {
+      const n = Math.min(WOLF.maxCount, 1 + (state.day - 1));
+      message = `Dusk — ${n} ${n === 1 ? 'wolf' : 'wolves'} come tonight. Get to the fire!`;
+      color = TOKENS.accent;
+    } else if (state.hunger < 25) {
+      message = 'Hungry — eat berries (Enter)';
+      color = TOKENS.need.hunger;
+    }
+    if (!message) return;
+    context.font = `${TYPE.hud.weight} ${TYPE.hud.size}px ${FONT}`;
+    const w = context.measureText(message).width + 36;
+    const x = (FIELD.width - w) / 2;
+    const y = 82;
+    roundRect(context, x, y, w, 32, 16);
+    context.fillStyle = TOKENS.surface.panel;
+    context.fill();
+    context.strokeStyle = 'rgba(247, 234, 208, 0.16)';
+    context.lineWidth = 1;
+    context.stroke();
+    text(message, FIELD.width / 2, y + 22, TYPE.hud.size, color, 'center', TYPE.hud.weight);
+  }
+
   function drawHud(state) {
-    // Top bar: day and clock, health and hunger, score.
+    // Top bar: day and clock, health and hunger, score — reading order left to right.
     roundRect(context, 16, 14, FIELD.width - 32, 56, 16);
-    context.fillStyle = PALETTE.hudPanel;
+    context.fillStyle = TOKENS.surface.panel;
     context.fill();
     context.strokeStyle = 'rgba(247, 234, 208, 0.16)';
     context.lineWidth = 1;
     context.stroke();
     const phaseLabel = state.phase === 'day' ? 'Daytime' : state.phase === 'dusk' ? 'Dusk' : 'Night';
-    text(`Day ${state.day} · ${phaseLabel}`, 34, 50, 22, PALETTE.hudText, 'left', '700');
+    text(`Day ${state.day} · ${phaseLabel}`, 34, 48, TYPE.hudLarge.size, TOKENS.text.primary, 'left', TYPE.hudLarge.weight);
     // Day progress: a thin arc of the whole day under the label.
-    const dayFrac = state.time / 66;
+    const dayFrac = state.time / DAY_LENGTH;
     context.fillStyle = 'rgba(255, 255, 255, 0.18)';
     roundRect(context, 34, 56, 150, 5, 2.5);
     context.fill();
-    context.fillStyle = PALETTE.accent;
+    context.fillStyle = TOKENS.accent;
     roundRect(context, 34, 56, Math.max(5, 150 * dayFrac), 5, 2.5);
     context.fill();
-    bar(300, 26, 220, 20, state.health / PLAYER.maxHealth, PALETTE.health, `Health ${Math.ceil(state.health)}`);
-    bar(540, 26, 220, 20, state.hunger / PLAYER.maxHunger, PALETTE.hunger, `Hunger ${Math.ceil(state.hunger)}`);
-    if (state.phase === 'night') {
-      text('Wolves out tonight', 780, 48, 18, '#ff8a7a', 'left', '700');
-    } else {
-      text(state.phase === 'dusk' ? 'Night falls — get to the fire!' : 'Gather before dark', 780, 48, 18, PALETTE.hudMuted, 'left');
-    }
-    text(`Score ${state.score}`, FIELD.width - 34, 50, 22, PALETTE.hudText, 'right', '700');
+    meter('Health', 300, state.health, PLAYER.maxHealth, TOKENS.need.health);
+    meter('Hunger', 610, state.hunger, PLAYER.maxHunger, TOKENS.need.hunger);
+    text(`Score ${state.score}`, FIELD.width - 34, 48, TYPE.hudLarge.size, TOKENS.text.primary, 'right', TYPE.hudLarge.weight);
 
-    // Inventory: four slots, bottom left, selected ring in amber.
-    const slotSize = 58;
-    const gap = 10;
-    const startX = 16;
-    const y = FIELD.height - slotSize - 16;
+    banner(state);
+
+    // Inventory: four named slots, bottom left, selected ring in amber.
+    const { x: startX, y, size: slotSize, gap } = INVENTORY_GEOMETRY;
     for (let i = 0; i < 4; i += 1) {
       const x = startX + i * (slotSize + gap);
       roundRect(context, x, y, slotSize, slotSize, 14);
-      context.fillStyle = PALETTE.hudPanel;
+      context.fillStyle = TOKENS.surface.panel;
       context.fill();
       context.lineWidth = state.selected === i ? 3 : 1;
-      context.strokeStyle = state.selected === i ? PALETTE.accent : 'rgba(247, 234, 208, 0.25)';
+      context.strokeStyle = state.selected === i ? TOKENS.accent : 'rgba(247, 234, 208, 0.25)';
       context.stroke();
-      slotIcon(SLOT_NAMES[i], x + slotSize / 2, y + 26);
+      slotIcon(SLOT_NAMES[i], x + slotSize / 2, y + 24);
       const count = state.inv[SLOT_NAMES[i]];
-      text(String(count), x + slotSize - 8, y + slotSize - 8, 17, PALETTE.hudText, 'right', '700');
-      text(String(i + 1), x + 8, y + 17, 12, PALETTE.hudMuted, 'left');
+      text(String(count), x + slotSize - 7, y + 17, 15, TOKENS.text.primary, 'right', 700);
+      text(String(i + 1), x + 7, y + 16, 11, TOKENS.text.muted, 'left');
+      text(SLOT_LABELS[i].toUpperCase(), x + slotSize / 2, y + slotSize - 8, 10, TOKENS.text.muted, 'center');
     }
     // Inventory hints sit in the free stretch between the slots and the controls.
-    text('1-4 select · Enter use · T craft torch', 310, FIELD.height - 22, 14, PALETTE.hudMuted, 'left');
+    text('1-4 select · Enter use · T craft torch', 318, FIELD.height - 22, TYPE.small.size, TOKENS.text.muted, 'left');
     // Controls, bottom right.
-    text('A/D move · E gather · Space swing · B campfire · Q wall · P pause', FIELD.width - 16, FIELD.height - 22, 14, PALETTE.hudMuted, 'right');
+    text('A/D move · E gather · Space swing · B campfire · Q wall · P pause', FIELD.width - 16, FIELD.height - 22, TYPE.small.size, TOKENS.text.muted, 'right');
     if (state.player.torchTimer > 0) {
-      text(`Torch ${Math.ceil(state.player.torchTimer)}s`, 310, FIELD.height - 44, 15, PALETTE.accent, 'left', '700');
+      text(`Torch ${Math.ceil(state.player.torchTimer)}s`, 318, FIELD.height - 48, 15, TOKENS.accent, 'left', 700);
     }
   }
 
-  /** Paint one frame: sky, ground, world, darkness, particles, HUD. */
+  /** Paint one frame: background layers, celestials, world, darkness, particles, HUD. */
   function draw(state, screen, dark) {
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.fillStyle = '#11141b';
     context.fillRect(0, 0, canvas.width, canvas.height);
     context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawSky(state, dark);
-    drawGround(dark);
+    drawBackground(dark);
+    drawCelestials(state);
     for (const node of state.nodes) drawNode(node, dark, state.elapsed);
-    for (const wall of state.walls) drawWall(wall);
-    for (const fire of state.fires) drawFire(fire, state.elapsed);
-    for (const wolf of state.wolves) if (wolf.active) drawWolf(wolf, dark);
+    for (const wall of state.walls) if (wall.active) drawWall(wall);
+    for (const fire of state.fires) if (fire.active) drawFire(fire, state.elapsed);
+    for (const wolf of state.wolves) if (wolf.active) drawWolf(state, wolf, dark);
     drawPlayer(state, dark);
     drawDarkness(state, dark);
     drawParticles(state);
     if (screen === SCREEN_PLAY || screen === SCREEN_PAUSED) drawHud(state);
   }
 
+  buildLayers();
   resize();
   window.addEventListener('resize', resize);
   return { draw };

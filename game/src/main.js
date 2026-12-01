@@ -1,11 +1,15 @@
 // Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
 // steps (several in a slow frame, none in a fast one), and the renderer paints what is
-// there. The game moves between four screens: title, play, paused and game over. The
-// title, pause and game-over cards are DOM overlays in index.html, styled with the
-// better-ui finish; the world and HUD are canvas, so the screenshots show the whole game.
+// there. The loop is input -> update -> render, and every screen change goes through
+// the state table in state.js: the loop never sets a screen by hand, it asks the table
+// what an event means where it is. The title, pause and game-over cards are DOM overlays
+// in index.html, styled with the better-ui finish; the world and HUD are canvas, so the
+// screenshots show the whole game.
 //
 // ?seed=N fixes the world. ?shot=start|play|night|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
+// instead of running the loop, paints it twice and sets window.__shotReady for a
+// screenshot. ?state=title|playing|paused|day|dusk|night|over stages one state alone
+// the same way, so each state can be rendered and checked on its own.
 import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
 import {
@@ -17,14 +21,21 @@ import {
   ACTION_PAUSE, ACTION_SWING, ACTION_USE, createInput,
 } from './input.js';
 import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+import {
+  INVENTORY_GEOMETRY, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE,
+  createRenderer,
+} from './render.js';
+import { STATE_TABLE, debugStateFromSearch, transition } from './state.js';
+import { stagePhase, stageShot } from './shots.js';
 
 /** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
+const debugState = debugStateFromSearch(window.location.search);
+// A staged scene is a still: mark it so the card shows in its final state.
+if (shot || debugState) document.documentElement.setAttribute('data-shot', '');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
 const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
 
@@ -60,29 +71,71 @@ function showOverlay(which) {
   }
 }
 
+/** Paint a staged scene twice (the second pass settles the cross-faded background), then flag it ready. */
+function paintStill(scene, screen) {
+  let painted = 0;
+  function paint() {
+    renderer.draw(world.state, screen, world.darkness());
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function fillOverCard(days, score, best, cause) {
+  document.getElementById('over-days').textContent = `You survived ${days} day${days === 1 ? '' : 's'} in Emberwood`;
+  document.getElementById('over-score').textContent = `Score ${score} · Best ${best}`;
+  document.getElementById('over-cause').textContent = cause === 'starved'
+    ? 'Hunger took you in the dark.'
+    : 'The wolves took you in the dark.';
+}
+
 function runShot(name) {
   const scene = stageShot(name, world);
   if (scene.screen === SCREEN_TITLE) {
     showOverlay('title');
   } else if (scene.screen === SCREEN_OVER) {
     const state = world.state;
-    document.getElementById('over-days').textContent = `You survived ${state.day - 1} day${state.day - 1 === 1 ? '' : 's'} in Emberwood`;
-    document.getElementById('over-score').textContent = `Score ${state.score} · Best ${scene.best}`;
-    document.getElementById('over-cause').textContent = state.cause === 'starved'
-      ? 'Hunger took you in the dark.'
-      : 'The wolves took you in the dark.';
+    fillOverCard(state.day - 1, state.score, scene.best, state.cause);
     showOverlay('over');
   } else {
     showOverlay(null);
   }
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, world.darkness());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+  paintStill(scene, scene.screen);
+}
+
+function runDebugState(name) {
+  if (name === 'title') {
+    const scene = stageShot('start', world);
+    showOverlay('title');
+    paintStill(scene, SCREEN_TITLE);
+    return;
   }
-  requestAnimationFrame(paint);
+  if (name === 'over') {
+    const scene = stageShot('end', world);
+    const state = world.state;
+    fillOverCard(state.day - 1, state.score, scene.best, state.cause);
+    showOverlay('over');
+    paintStill(scene, SCREEN_OVER);
+    return;
+  }
+  if (name === 'paused') {
+    const scene = stagePhase('day', world);
+    showOverlay('pause');
+    paintStill(scene, SCREEN_PAUSED);
+    return;
+  }
+  if (name === 'playing') {
+    const scene = stagePhase('day', world);
+    showOverlay(null);
+    paintStill(scene, SCREEN_PLAY);
+    return;
+  }
+  // day, dusk, night: one phase staged alone.
+  const scene = stagePhase(name, world);
+  showOverlay(null);
+  paintStill(scene, SCREEN_PLAY);
 }
 
 function runGame() {
@@ -113,13 +166,9 @@ function runGame() {
     world.reset();
     accumulator = 0;
     moveTarget = null;
-    screen = SCREEN_PLAY;
-    showOverlay(null);
-    announce('Playing. Gather wood and stone before dark.');
   }
 
   function endGame() {
-    screen = SCREEN_OVER;
     const state = world.state;
     const days = state.day - 1;
     if (state.score > best) {
@@ -134,13 +183,23 @@ function runGame() {
         // Storage can be off: the best then lasts this visit only.
       }
     }
-    document.getElementById('over-days').textContent = `You survived ${days} day${days === 1 ? '' : 's'} in Emberwood`;
-    document.getElementById('over-score').textContent = `Score ${state.score} · Best ${best}`;
-    document.getElementById('over-cause').textContent = state.cause === 'starved'
-      ? 'Hunger took you in the dark.'
-      : 'The wolves took you in the dark.';
-    showOverlay('over');
+    fillOverCard(days, state.score, best, state.cause);
     announce(`Game over. Survived ${days} days. Score ${state.score}.`);
+  }
+
+  /**
+   * Move to the next screen for `event`, through the state table. Entering play from
+   * anywhere but pause starts a fresh game; entering over fills the end card.
+   */
+  function goTo(event) {
+    const next = transition(screen, event);
+    if (next === screen) return;
+    if (next === SCREEN_PLAY && screen !== SCREEN_PAUSED) startGame();
+    if (next === SCREEN_OVER) endGame();
+    screen = next;
+    showOverlay(STATE_TABLE[next].overlay);
+    if (next === SCREEN_PAUSED) announce('Paused.');
+    if (next === SCREEN_PLAY) announce('Playing.');
   }
 
   function handleActions() {
@@ -149,23 +208,21 @@ function runGame() {
     const click = input.takeClick();
     if (click && screen === SCREEN_PLAY) {
       // Clicking an inventory slot selects it; clicking the world walks there.
-      const slotY = 720 - 58 - 16;
-      if (click.y >= slotY && click.y <= slotY + 58 && click.x >= 16 && click.x < 16 + 4 * 68) {
-        world.state.selected = Math.min(3, Math.floor((click.x - 16) / 68));
+      const { x: sx, y: sy, size, gap, count } = INVENTORY_GEOMETRY;
+      if (click.y >= sy && click.y <= sy + size && click.x >= sx && click.x < sx + count * (size + gap)) {
+        world.state.selected = Math.min(count - 1, Math.floor((click.x - sx) / (size + gap)));
       } else {
         moveTarget = click.x;
       }
     }
     if (select !== null && screen === SCREEN_PLAY) world.state.selected = select;
-    if ((actions & (ACTION_CONFIRM | ACTION_SWING)) && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      showOverlay('pause');
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      showOverlay(null);
-      announce('Playing.');
+    if (actions & (ACTION_CONFIRM | ACTION_SWING)) {
+      if (screen === SCREEN_TITLE || screen === SCREEN_OVER) goTo('confirm');
+      else if (screen === SCREEN_PAUSED) goTo('confirm');
+    }
+    if (actions & ACTION_PAUSE) {
+      if (screen === SCREEN_PLAY) goTo('pause');
+      else if (screen === SCREEN_PAUSED) goTo('pause');
     }
     return actions;
   }
@@ -203,12 +260,11 @@ function runGame() {
     if (events & EVENT_WOLF_DOWN) audio.growl();
     if (events & EVENT_DAWN) audio.chime();
     if (events & EVENT_DUSK) audio.growl();
-    if (events & EVENT_HOWL) audio.growl();
-    if (world.state.fires.length > 0) {
-      const near = world.state.fires.reduce((m, f) => Math.min(m, Math.abs(f.x - world.state.player.x)), Infinity);
-      audio.crackle(Math.max(0, 1 - near / 500));
-    }
-    if (events & EVENT_OVER) endGame();
+    if (events & EVENT_HOWL) audio.howl();
+    audio.setWind(world.state.phase);
+    const nearFire = world.nearestFireDistance(world.state.player.x);
+    audio.crackle(Math.max(0, 1 - nearFire / 500));
+    if (events & EVENT_OVER) goTo('over');
   }
 
   function frame(now) {
@@ -231,13 +287,14 @@ function runGame() {
     renderer.draw(world.state, screen, world.darkness());
   }
 
-  document.getElementById('btn-start').addEventListener('click', () => { audio.unlock(); startGame(); });
-  document.getElementById('btn-resume').addEventListener('click', () => {
-    screen = SCREEN_PLAY;
-    showOverlay(null);
-    announce('Playing.');
-  });
-  document.getElementById('btn-again').addEventListener('click', () => { audio.unlock(); startGame(); });
+  // A clicked button keeps keyboard focus, so Space would press it again mid-game:
+  // hand focus back to the page once the click has done its job.
+  function blurButton(event) {
+    event.currentTarget.blur();
+  }
+  document.getElementById('btn-start').addEventListener('click', (event) => { audio.unlock(); blurButton(event); goTo('clickStart'); });
+  document.getElementById('btn-resume').addEventListener('click', (event) => { blurButton(event); goTo('clickResume'); });
+  document.getElementById('btn-again').addEventListener('click', (event) => { audio.unlock(); blurButton(event); goTo('clickAgain'); });
   document.getElementById('btn-mute').addEventListener('click', (event) => {
     audio.unlock();
     audio.setMuted(!audio.isMuted());
@@ -246,11 +303,7 @@ function runGame() {
 
   // Leaving the tab pauses a running game rather than letting wolves hunt unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      showOverlay('pause');
-      announce('Paused.');
-    }
+    if (document.hidden && screen === SCREEN_PLAY) goTo('hidden');
   });
 
   showOverlay('title');
@@ -259,4 +312,5 @@ function runGame() {
 }
 
 if (shot) runShot(shot);
+else if (debugState) runDebugState(debugState);
 else runGame();

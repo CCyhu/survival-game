@@ -1,11 +1,25 @@
-// Emberwood Survival: every tuning number and colour in one place. The playfield is a
-// fixed 1280x720 logical area; the renderer scales it to the window, so no rule below
-// depends on the screen size. Autumn forest palette: deep pine, amber, ember orange.
+// Emberwood Survival — every tuning number, colour and type size in one place.
+// The playfield is a fixed 1280x720 logical area; the renderer scales it to the
+// window, so no rule below depends on the screen size.
+//
+// Colours are semantic tokens, not raw values: a token names a job (sky at dusk,
+// the health fill, danger text) and the renderer and page only ever use tokens.
+// Measured contrast on the dark panel (#20180f): primary text 14.71:1, muted text
+// 8.68:1, accent 9.83:1, danger 7.65:1 — all pass 4.5:1. The one pair that failed
+// in v1.0 was light text drawn *inside* the health/hunger fills (3.22:1 and
+// 1.72:1), so the HUD now puts every label and number outside the fill.
+//
+// Type is one small scale: each role is a single decision of size, weight and
+// line-height, and headings descend with their level (44 title, 34 heading).
+// Autumn forest palette: deep pine, amber, ember orange.
 
 export const FIELD = { width: 1280, height: 720, groundY: 664 };
 
 /** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
 export const STEP = 1 / 60;
+
+/** The canvas buffer is scaled by devicePixelRatio, capped here so a 3x phone screen does not triple the pixels. */
+export const DPR_MAX = 2;
 
 /** One full day: 40 s of daylight, a 6 s dusk, then 20 s of night. */
 export const DAY = { daySeconds: 40, duskSeconds: 6, nightSeconds: 20 };
@@ -56,21 +70,37 @@ export const WOLF = {
 
 export const SCORE = { perDay: 100, perWolf: 25, perGather: 2, perBuild: 10 };
 
+/** Object-pool sizes: nothing in the inner loop allocates, so the pools are sized up front. */
+export const POOLS = { wolves: 6, particles: 140, floats: 24, fires: 3, walls: 4 };
+
+/** Weather: leaves drift by day, fireflies by night, both from the particle pool. */
+export const WEATHER = {
+  leafEvery: 0.7, // seconds between falling leaves, on average
+  fireflyCount: 14, // fireflies kept aloft through the night
+  fireflyEvery: 0.4,
+};
+
 export const BEST_KEY = 'emberwood-survival-best';
 
-export const PALETTE = {
-  skyDayTop: '#7ec8e3',
-  skyDayBottom: '#cfeeda',
-  skyDuskTop: '#e8915a',
-  skyDuskBottom: '#f7c873',
-  skyNightTop: '#0d1b2e',
-  skyNightBottom: '#1d3550',
+/**
+ * Semantic colour tokens. `sky` holds one gradient per phase of the day; `need`
+ * holds the two survival meters; `danger` is the one warning hue and is never
+ * used for anything else; `text` and `surface` are the HUD's ink and panels.
+ */
+export const TOKENS = {
+  sky: {
+    day: { top: '#7ec8e3', bottom: '#cfeeda' },
+    dusk: { top: '#e8915a', bottom: '#f7c873' },
+    night: { top: '#0d1b2e', bottom: '#1d3550' },
+  },
   sun: '#ffd66b',
   moon: '#f4f1de',
   hillFar: '#5d7d4a',
   hillNear: '#3e5c33',
+  pine: '#2c4630',
   ground: '#6b4a2f',
   groundTop: '#7d9b4a',
+  nightShade: '#0d1b2e',
   treeTrunk: '#5a3d24',
   treeCanopy: ['#c97b2d', '#d99a3d', '#7d9b4a', '#b45a2a'],
   rock: '#8a8f98',
@@ -89,12 +119,26 @@ export const PALETTE = {
   fireMid: '#ff8a3d',
   fireEdge: '#e84a1d',
   ember: '#ffb347',
-  hudPanel: 'rgba(20, 16, 10, 0.72)',
-  hudText: '#f7ead0',
-  hudMuted: '#c9b48f',
-  health: '#e84a3d',
-  hunger: '#ff9f2e',
+  text: { primary: '#f7ead0', muted: '#c9b48f' },
+  surface: { panel: 'rgba(20, 16, 10, 0.72)', card: '#20180f', raised: '#2a2013' },
   accent: '#ffb347',
+  need: { health: '#e84a3d', hunger: '#ff9f2e' },
+  danger: '#ff8a7a',
+  outline: 'rgba(24, 16, 6, 0.9)',
+};
+
+/** One type scale for the whole game: size, weight and unitless line-height per role. */
+export const TYPE = {
+  title: { size: 44, weight: 700, height: 1.1 },
+  heading: { size: 34, weight: 700, height: 1.15 },
+  hudLarge: { size: 22, weight: 700, height: 1.2 },
+  hud: { size: 18, weight: 700, height: 1.3 },
+  body: { size: 17, weight: 400, height: 1.5 },
+  small: { size: 14, weight: 400, height: 1.45 },
+  caption: { size: 12, weight: 400, height: 1.4 },
+  float: { size: 19, weight: 700, height: 1.3 },
+  meterLabel: { size: 16, weight: 700, height: 1.3 },
+  meterValue: { size: 16, weight: 700, height: 1.3 },
 };
 
 export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
