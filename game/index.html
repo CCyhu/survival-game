@@ -1,408 +1,333 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Emberwood Survival</title>
 <style>
-  /* Emberwood Survival — DOM shell and accessible overlay surfaces.
-     Canvas handles world & HUD rendering; overlays use semantic tokens,
-     concentric radii, tabular figures, and motion gated behind reduced-motion. */
-
+  /* Emberwood Survival HUD — better-ui / better-colors / better-typography.
+     One palette, one type ladder, concentric radii (20 outer / 12 inner),
+     shadow rings instead of depth borders, tabular numbers for scores. */
   :root {
-    --ink: #f7f1e3;
-    --ink-dim: #cfc6ae;
-    --panel: rgba(16, 22, 18, 0.95);
-    --panel-sub: rgba(247, 241, 227, 0.06);
-    --panel-edge: rgba(247, 241, 227, 0.16);
-    --accent: #ffb454;
-    --accent-ink: #241a12;
-    --danger: #ff7a6e;
-    --safe: #7dc98a;
-    --rain: #79b8e6;
-    --radius-outer: 20px;
-    --radius-inner: 12px;
+    --panel: rgba(16, 20, 16, 0.88);
+    --edge: rgba(255, 255, 255, 0.14);
+    --ink: #f5f0e6;
+    --ink-dim: #c9c2b2;
+    --accent: #f2c14e;
+    --danger: #ff5a4e;
+    --good: #7fce5a;
+    --r-out: 20px;
+    --r-in: 12px;
   }
-
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #0c1226; }
   body {
-    background: #0d120c;
-    color: var(--ink);
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    min-height: 100dvh;
+    color: var(--ink);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0;
     overflow: hidden;
   }
-
-  /* Fits cleanly at 1280x720 with zero scrollbars while scaling proportionally. */
-  .stage {
+  #stage {
     position: relative;
-    width: min(100vw, calc(100dvh * 16 / 9));
-    max-width: 1280px;
+    width: min(100vw, 177.78vh);
+    height: min(100vh, 56.25vw);
     aspect-ratio: 16 / 9;
   }
-  .stage canvas {
+  canvas#game {
     display: block;
-    width: 100% !important;
-    height: 100% !important;
-    border-radius: var(--radius-outer);
-    outline: 1px solid oklch(1 0 0 / 0.1);
-    outline-offset: -1px;
-    box-shadow:
-      0 0 0 1px rgba(247, 241, 227, 0.08),
-      0 24px 64px rgba(0, 0, 0, 0.55);
+    width: 100%;
+    height: 100%;
+    background: #0c1226;
+    image-rendering: pixelated;
   }
-
-  /* ---- Overlays: concentric radii, shadow rings, contained scroll ---- */
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: var(--r-out);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25), 0 8px 28px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(2px);
+  }
+  /* Top bar: day, weather, needs, score. Reading order left to right. */
+  #hud-top {
+    position: absolute;
+    top: 1.5%;
+    left: 1.5%;
+    right: 1.5%;
+    display: flex;
+    align-items: center;
+    gap: 2.2%;
+    padding: 1.1% 1.6%;
+    font-variant-numeric: tabular-nums;
+  }
+  #dayLabel { font-size: clamp(13px, 1.7vw, 22px); font-weight: 700; white-space: nowrap; }
+  .wx { font-size: clamp(10px, 1.1vw, 14px); color: var(--ink-dim); font-weight: 600; letter-spacing: 0.04em; white-space: nowrap; }
+  #waveLabel { color: var(--accent); }
+  .need { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .need label { font-size: clamp(10px, 1.1vw, 14px); color: var(--ink-dim); font-weight: 600; white-space: nowrap; }
+  .bar {
+    flex: 1;
+    height: clamp(8px, 1.2vw, 14px);
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar i { display: block; height: 100%; border-radius: 999px; transition: width 150ms ease-out; }
+  .need b { font-size: clamp(11px, 1.2vw, 15px); min-width: 2ch; text-align: right; }
+  #scoreBox { text-align: right; white-space: nowrap; }
+  #scoreNum { font-size: clamp(14px, 1.8vw, 24px); font-weight: 800; }
+  #weaponBadge { display: block; font-size: clamp(9px, 1vw, 12px); color: var(--accent); font-weight: 700; letter-spacing: 0.04em; min-height: 1em; }
+  /* Radar, top right under the bar. */
+  #radar {
+    position: absolute;
+    top: 11.5%;
+    right: 1.5%;
+    padding: 8px 10px 6px;
+    text-align: right;
+  }
+  #radarLabel { font-size: clamp(9px, 1vw, 12px); font-weight: 700; letter-spacing: 0.05em; color: var(--ink-dim); }
+  #radarCanvas { display: block; margin-top: 4px; }
+  /* Day banner, centred. */
+  #banner {
+    position: absolute;
+    top: 13%;
+    left: 50%;
+    transform: translate(-50%, -8px);
+    padding: 10px 26px;
+    text-align: center;
+    opacity: 0;
+    transition: opacity 150ms ease-out, transform 150ms ease-out;
+    pointer-events: none;
+  }
+  #banner.show { opacity: 1; transform: translate(-50%, 0); }
+  #bannerTitle { font-size: clamp(15px, 1.9vw, 24px); font-weight: 800; letter-spacing: -0.01em; }
+  #bannerSub { font-size: clamp(11px, 1.3vw, 15px); color: var(--ink-dim); margin-top: 2px; }
+  /* Bottom dock: inventory + craft bar. */
+  #dock {
+    position: absolute;
+    left: 1.5%;
+    right: 1.5%;
+    bottom: 1.5%;
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+  }
+  #inventory { display: flex; gap: 6px; padding: 8px; }
+  .slot {
+    width: clamp(44px, 5.4vw, 68px);
+    border-radius: var(--r-in);
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid transparent;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 5px 2px 4px;
+  }
+  .slot.sel { border-color: var(--accent); }
+  .slot svg { width: 55%; height: auto; display: block; }
+  .slot .nm { font-size: clamp(8px, 0.9vw, 11px); font-weight: 700; letter-spacing: 0.03em; color: var(--ink-dim); margin-top: 2px; }
+  .slot .ct { font-size: clamp(12px, 1.4vw, 17px); font-weight: 800; font-variant-numeric: tabular-nums; }
+  .slot .ky {
+    position: absolute;
+    font-size: 10px;
+    color: var(--ink-dim);
+  }
+  #craftbar {
+    flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-content: center;
+    padding: 8px 10px;
+  }
+  .pill {
+    font-size: clamp(10px, 1.15vw, 14px);
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--edge);
+    white-space: nowrap;
+    transition: opacity 150ms ease-out;
+  }
+  .pill.dim { opacity: 0.45; }
+  .pill b { color: var(--accent); }
+  #btn-mute {
+    position: absolute;
+    right: 10px;
+    top: 142px;
+    font: inherit;
+    font-size: clamp(10px, 1.1vw, 13px);
+    font-weight: 700;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 999px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  /* Overlays. */
   .overlay {
     position: absolute;
     inset: 0;
-    display: flex;
+    display: none;
     align-items: center;
     justify-content: center;
-    padding: 24px;
-    background: rgba(10, 14, 11, 0.48);
-    border-radius: var(--radius-outer);
-    overscroll-behavior: contain;
+    background: rgba(8, 12, 10, 0.45);
+    z-index: 5;
   }
-  .overlay.hidden { display: none; }
-
+  .overlay.show { display: flex; }
   .card {
-    width: min(620px, 100%);
-    max-height: calc(100% - 16px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 28px 32px;
-    background: var(--panel);
-    border: 1px solid transparent;
-    border-radius: var(--radius-outer);
-    box-shadow:
-      0 0 0 1px rgba(247, 241, 227, 0.12),
-      0 16px 48px rgba(0, 0, 0, 0.55);
+    width: min(640px, 86%);
+    padding: 30px 34px 26px;
     text-align: center;
+    background: rgba(14, 18, 14, 0.94);
+    border: 1px solid var(--edge);
+    border-radius: var(--r-out);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3), 0 18px 60px rgba(0, 0, 0, 0.5);
   }
-  .card h1 {
-    margin: 0 0 8px;
-    font-size: 42px;
-    line-height: 1.1;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    text-wrap: balance;
-  }
-  .card h2 {
-    margin: 0 0 8px;
-    font-size: 32px;
-    line-height: 1.2;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    text-wrap: balance;
-  }
-  .tagline {
-    margin: 0 0 18px;
-    font-size: 16px;
-    line-height: 1.5;
-    color: var(--ink-dim);
-    text-wrap: pretty;
-  }
-  .eyebrow {
-    margin: 0 0 8px;
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--accent);
-  }
-
-  /* Three how-to cards & pause panels: 16px group gap vs 8px inner spacing. */
-  .howto {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-    margin: 0 0 16px;
-    text-align: start;
-  }
-  .howto div {
-    padding: 12px;
-    background: var(--panel-sub);
-    border-radius: var(--radius-inner);
-  }
-  .howto h3 {
-    margin: 0 0 4px;
-    font-size: 14px;
-    line-height: 1.3;
-    font-weight: 600;
-  }
-  .howto p {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.45;
-    color: var(--ink-dim);
-  }
-
-  .objective-box {
-    margin: 0 0 16px;
-    padding: 12px 16px;
-    background: rgba(255, 180, 84, 0.10);
-    border: 1px solid rgba(255, 180, 84, 0.28);
-    border-radius: var(--radius-inner);
-    text-align: start;
-  }
-  .objective-box .label {
-    display: block;
-    margin: 0 0 4px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--accent);
-  }
-  .objective-box p {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.45;
-    color: var(--ink);
-  }
-
-  .controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 12px;
-    justify-content: center;
-    margin: 0 0 18px;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--ink-dim);
-  }
-  .pause-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 16px;
-    margin: 0 0 18px;
+  .eyebrow { font-size: 12px; font-weight: 800; letter-spacing: 0.14em; color: var(--accent); }
+  .card h1 { font-size: clamp(30px, 4vw, 44px); font-weight: 800; letter-spacing: -0.01em; text-wrap: balance; margin: 6px 0 10px; }
+  .card p.lede { font-size: clamp(14px, 1.6vw, 18px); color: var(--ink-dim); line-height: 1.5; text-wrap: balance; }
+  .cols { display: flex; gap: 10px; margin: 18px 0; text-align: left; }
+  .cols div {
+    flex: 1;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: var(--r-in);
     padding: 12px 14px;
-    background: var(--panel-sub);
-    border-radius: var(--radius-inner);
-    text-align: start;
     font-size: 13px;
     line-height: 1.45;
     color: var(--ink-dim);
   }
-  .pause-grid div {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  kbd {
+  .cols b { display: block; color: var(--ink); font-size: 14px; margin-bottom: 3px; }
+  .keys { font-size: 13px; color: var(--ink-dim); line-height: 1.9; }
+  .keys b {
     display: inline-block;
-    min-width: 22px;
-    padding: 2px 6px;
-    border: 1px solid var(--panel-edge);
-    border-bottom-width: 2px;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--edge);
     border-radius: 6px;
-    background: rgba(247, 241, 227, 0.08);
+    padding: 0 7px;
+    margin: 0 1px;
     color: var(--ink);
-    font: 600 12px/1.2 system-ui, sans-serif;
-    text-align: center;
-    flex-shrink: 0;
+    font-weight: 700;
   }
-
-  .actions {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-  }
-
-  /* ---- Buttons: one filled primary CTA per view; 0.96 press scale over 150ms ease-out ---- */
   .btn {
-    display: inline-block;
-    padding: 11px 26px;
-    border: 1px solid transparent;
-    border-radius: 999px;
+    font: inherit;
+    font-size: 17px;
+    font-weight: 800;
+    color: #241a12;
     background: var(--accent);
-    color: var(--accent-ink);
-    font: 600 17px/1.3 system-ui, sans-serif;
+    border: 0;
+    border-radius: 999px;
+    padding: 13px 34px;
+    margin-top: 20px;
     cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition-property: transform, background-color, opacity;
-    transition-duration: 150ms;
-    transition-timing-function: ease-out;
+    transition: transform 150ms ease-out, opacity 150ms ease-out;
   }
-  .btn.ghost {
-    background: transparent;
-    color: var(--ink);
-    border-color: var(--panel-edge);
-  }
-  .btn:disabled { opacity: 0.5; cursor: default; }
-  .btn:not(:disabled):active { transform: scale(0.96); }
-  .btn:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 3px;
-  }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--edge); }
+  .btn:focus-visible, #btn-mute:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .fine { margin-top: 14px; font-size: 13px; color: var(--ink-dim); }
+  #endCause { color: var(--danger); }
+  #endStats { font-size: 15px; color: var(--ink-dim); margin-top: 8px; font-variant-numeric: tabular-nums; }
   @media (hover: hover) {
-    .btn:not(.ghost):hover { background: #ffc370; }
-    .btn.ghost:hover { background: rgba(247, 241, 227, 0.08); }
-  }
-
-  .best {
-    margin: 14px 0 0;
-    font-size: 14px;
-    line-height: 1.4;
-    color: var(--ink-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .stats {
-    margin: 0 0 18px;
-    font-size: 16px;
-    line-height: 1.5;
-    color: var(--ink);
-    font-variant-numeric: tabular-nums;
-  }
-  .cause { color: var(--danger); }
-
-  /* Accessible mute pill in bottom-right: dark panel keeps >= 7.77:1 contrast over grass. */
-  .mute {
-    position: absolute;
-    bottom: 12px;
-    right: 12px;
-    height: 28px;
-    padding: 0 10px;
-    border: 1px solid var(--panel-edge);
-    border-radius: 12px;
-    background: var(--panel);
-    color: var(--ink-dim);
-    font: 500 12px/1 system-ui, sans-serif;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition-property: transform, background-color, color;
-    transition-duration: 150ms;
-    transition-timing-function: ease-out;
-  }
-  .mute:not(:disabled):active { transform: scale(0.96); }
-  .mute:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  @media (hover: hover) {
-    .mute:hover { color: var(--ink); background: rgba(28, 36, 30, 0.94); }
-  }
-
-  /* Screenshots and ?state= debug views settle immediately; high-frequency pause
-     opens crisply without waiting on a 500ms entrance stagger. */
-  html.shot .overlay .card > * { animation: none !important; }
-  #pause-screen:not(.hidden) .card {
-    animation: fadein 140ms ease-out both;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    #title-screen:not(.hidden) .card > *,
-    #end-screen:not(.hidden) .card > * {
-      animation: rise 300ms ease-out both;
-    }
-    #title-screen:not(.hidden) .card > *:nth-child(2),
-    #end-screen:not(.hidden) .card > *:nth-child(2) { animation-delay: 100ms; }
-    #title-screen:not(.hidden) .card > *:nth-child(3),
-    #end-screen:not(.hidden) .card > *:nth-child(3) { animation-delay: 200ms; }
-    #title-screen:not(.hidden) .card > *:nth-child(4),
-    #end-screen:not(.hidden) .card > *:nth-child(4) { animation-delay: 300ms; }
-    #title-screen:not(.hidden) .card > *:nth-child(5),
-    #end-screen:not(.hidden) .card > *:nth-child(5) { animation-delay: 400ms; }
-    #title-screen:not(.hidden) .card > *:nth-child(6),
-    #end-screen:not(.hidden) .card > *:nth-child(6) { animation-delay: 500ms; }
-    @keyframes rise {
-      from { opacity: 0; filter: blur(4px); transform: translateY(12px); }
-      to { opacity: 1; filter: blur(0); transform: translateY(0); }
-    }
+    .btn:hover { transform: scale(1.03); }
+    .btn:active { transform: scale(0.96); }
+    #btn-mute:hover { transform: scale(1.04); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .overlay:not(.hidden) .card > * { animation: fadein 180ms ease-out both; }
+    * { transition: opacity 150ms ease-out !important; }
   }
-  @keyframes fadein { from { opacity: 0; } to { opacity: 1; } }
 </style>
 </head>
 <body>
-  <div class="stage">
-    <canvas id="game" width="1280" height="720"></canvas>
-    <button class="mute" id="mute-badge" type="button" aria-label="Toggle audio mute">Sound on (M)</button>
+<div id="stage">
+  <canvas id="game" width="1280" height="720"></canvas>
 
-    <div class="overlay" id="title-screen">
-      <div class="card">
-        <p class="eyebrow">A survival game</p>
-        <h1>Emberwood Survival</h1>
-        <p class="tagline">One clearing, ninety seconds a day. Gather before dark, shelter your fire from rain, and hold off escalating wolf waves and the Day 3 Bear.</p>
-        <div class="howto">
-          <div><h3>Gather</h3><p>Chop oak and pine, crack stone, pick berries, mushrooms and herbs. Everything regrows at dawn.</p></div>
-          <div><h3>Build</h3><p>Campfires, walls, traps, and Shelters (S) to stay dry in rain. Forge a Spear (V) and Axe II (U).</p></div>
-          <div><h3>Survive</h3><p>Cook mushrooms (K), roast meat (C), heal with Bandage (F) or Herbs (H). Parry “!” swings!</p></div>
-        </div>
-        <div class="controls">
-          <span><kbd>A</kbd><kbd>D</kbd> move</span>
-          <span><kbd>E</kbd> gather</span>
-          <span><kbd>Space</kbd> swing/thrust</span>
-          <span><kbd>B</kbd> fire</span>
-          <span><kbd>S</kbd> shelter</span>
-          <span><kbd>V</kbd> spear</span>
-          <span><kbd>F</kbd> bandage</span>
-          <span><kbd>H</kbd> herb</span>
-          <span><kbd>K</kbd> cook</span>
-          <span><kbd>P</kbd> pause</span>
-        </div>
-        <div class="actions">
-          <button class="btn" id="start-btn" type="button">Start surviving</button>
-        </div>
-        <p class="best" id="best-score"></p>
-      </div>
+  <div id="hud-top" class="panel">
+    <span id="dayLabel">Day 1 · Daytime</span>
+    <span class="wx" id="weatherLabel">CLEAR</span>
+    <span class="wx" id="waveLabel"></span>
+    <span class="need"><label>Health</label><span class="bar"><i id="hpBar"></i></span><b id="hpNum">100</b></span>
+    <span class="need"><label>Hunger</label><span class="bar"><i id="hungerBar"></i></span><b id="hungerNum">100</b></span>
+    <span class="need"><label>Warmth</label><span class="bar"><i id="warmthBar"></i></span><b id="warmthNum">100</b></span>
+    <span id="scoreBox"><span style="font-size:11px;color:var(--ink-dim);font-weight:700">SCORE&nbsp;</span><span id="scoreNum">0</span><span id="weaponBadge"></span></span>
+  </div>
+
+  <div id="radar" class="panel">
+    <span id="radarLabel">CLEARING</span>
+    <canvas id="radarCanvas" width="220" height="28"></canvas>
+  </div>
+
+  <div id="banner" class="panel">
+    <div id="bannerTitle"></div>
+    <div id="bannerSub"></div>
+  </div>
+
+  <div id="dock">
+    <div id="inventory" class="panel">
+      <span class="slot sel"><svg viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="7" rx="3" fill="#b07d4f"/><rect x="3" y="9" width="18" height="3" rx="1.5" fill="#8b5e3c"/></svg><span class="nm">WOOD</span><span class="ct" id="inv-wood">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><polygon points="12,4 20,18 4,18" fill="#8a8a92"/><polygon points="12,4 20,18 12,18" fill="#5a5a62"/></svg><span class="nm">STONE</span><span class="ct" id="inv-stone">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><circle cx="9" cy="13" r="5" fill="#c03048"/><circle cx="16" cy="10" r="4" fill="#c03048"/><circle cx="17" cy="5" r="2" fill="#6fae4e"/></svg><span class="nm">BERRIES</span><span class="ct" id="inv-berries">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="13" rx="8" ry="6" fill="#8b5e3c"/><ellipse cx="12" cy="13" rx="4" ry="3" fill="#eec39a"/></svg><span class="nm">MEAT</span><span class="ct" id="inv-meat">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="7" rx="4" ry="5" fill="#ff8c2e"/><ellipse cx="12" cy="6" rx="2" ry="3" fill="#ffd23e"/><rect x="10" y="12" width="4" height="9" rx="1" fill="#8b5e3c"/></svg><span class="nm">TORCH</span><span class="ct" id="inv-torch">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><path d="M4 13 Q12 3 20 13 Q20 15 18 15 L6 15 Q4 15 4 13" fill="#d04040"/><rect x="10" y="15" width="4" height="6" rx="1" fill="#f2e4c8"/></svg><span class="nm">SHROOM</span><span class="ct" id="inv-mushroom">0</span></span>
+      <span class="slot"><svg viewBox="0 0 24 24"><path d="M12 20 L12 10 M12 12 Q6 6 5 4 Q11 5 12 10 M12 11 Q18 5 19 3 Q20 9 12 12" stroke="#6fae4e" stroke-width="2" fill="none" stroke-linecap="round"/></svg><span class="nm">HERB</span><span class="ct" id="inv-herb">0</span></span>
     </div>
-
-    <div class="overlay hidden" id="pause-screen" aria-hidden="true">
-      <div class="card">
-        <p class="eyebrow">Paused</p>
-        <h2>Take a breath.</h2>
-        <div class="objective-box">
-          <span class="label">Current Objective</span>
-          <p id="pause-objective">Gather Wood &amp; Stone and build a Campfire before dusk.</p>
-        </div>
-        <div class="pause-grid">
-          <div><kbd>A</kbd><kbd>D</kbd><span>Move (or click clearing)</span></div>
-          <div><kbd>E</kbd><span>Hold to gather nodes</span></div>
-          <div><kbd>Space</kbd><span>Attack / Parry “!”</span></div>
-          <div><kbd>1</kbd>–<kbd>7</kbd><kbd>Enter</kbd><span>Select &amp; use item</span></div>
-          <div><kbd>B</kbd><span>Campfire (5W 3S)</span></div>
-          <div><kbd>S</kbd><span>Shelter (8W 4S, keeps dry)</span></div>
-          <div><kbd>Q</kbd><span>Wall (4W)</span></div>
-          <div><kbd>R</kbd><span>Spike Trap (3W 2S)</span></div>
-          <div><kbd>V</kbd><span>Spear (4W 2S, long reach)</span></div>
-          <div><kbd>U</kbd><span>Axe II (6W 4S, 2× chop)</span></div>
-          <div><kbd>F</kbd><span>Bandage (2 Berries, +30 HP)</span></div>
-          <div><kbd>H</kbd><span>Herb (+10 HP)</span></div>
-          <div><kbd>C</kbd><span>Roast Meat at fire (+50 Hng)</span></div>
-          <div><kbd>K</kbd><span>Cook Shroom at fire (+25 Hng)</span></div>
-        </div>
-        <div class="actions">
-          <button class="btn" id="resume-btn" type="button">Resume</button>
-          <button class="btn ghost" id="restart-btn" type="button">Restart</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="overlay hidden" id="end-screen" aria-hidden="true">
-      <div class="card">
-        <p class="eyebrow cause" id="end-cause">Taken by the wolves</p>
-        <h2>The forest kept you.</h2>
-        <p class="stats" id="end-stats"></p>
-        <div class="actions">
-          <button class="btn" id="again-btn" type="button">Survive again</button>
-          <button class="btn ghost" id="title-btn" type="button">Title</button>
-        </div>
-      </div>
+    <div id="craftbar" class="panel">
+      <span class="pill" id="craft-fire"><b>B</b> · Fire · 5W 3S</span>
+      <span class="pill" id="craft-wall"><b>Q</b> · Wall · 4W</span>
+      <span class="pill" id="craft-trap"><b>R</b> · Trap · 3W 2S</span>
+      <span class="pill" id="craft-shelter"><b>S</b> · Shelter · 8W 4S</span>
+      <span class="pill" id="craft-spear"><b>V</b> · Spear · 4W 2S</span>
+      <span class="pill" id="craft-axe2"><b>U</b> · Axe II · 6W 4S</span>
+      <span class="pill" id="craft-torch"><b>T</b> · Torch · 1W</span>
+      <span class="pill" id="craft-bandage"><b>F</b> · Bandage · 2B</span>
+      <span class="pill" id="craft-herb"><b>H</b> · Herb · +10HP</span>
+      <span class="pill" id="craft-roast"><b>C</b> · Roast · 1M</span>
+      <span class="pill" id="craft-cook"><b>K</b> · Cook · 1Sh</span>
     </div>
   </div>
+
+  <button id="btn-mute" type="button">Sound on (M)</button>
+
+  <div id="overlay-title" class="overlay show">
+    <div class="card">
+      <div class="eyebrow">A SURVIVAL GAME</div>
+      <h1>Emberwood Survival</h1>
+      <p class="lede">One clearing, ninety seconds a day. Gather before dark, shelter your fire from rain, and hold off escalating wolf waves and the Day 3 Bear.</p>
+      <div class="cols">
+        <div><b>Gather</b>Chop oak and pine, crack stone, pick berries, mushrooms and herbs. Everything regrows at dawn.</div>
+        <div><b>Build</b>Campfires, walls, traps, and Shelters (S) to stay dry in rain. Forge a Spear (V) and Axe II (U).</div>
+        <div><b>Survive</b>Cook mushrooms (K), roast meat (C), heal with Bandage (F) or Herbs (H). Parry “!” swings!</div>
+      </div>
+      <div class="keys"><b>A</b><b>D</b> move &nbsp;<b>E</b> gather &nbsp;<b>Space</b> swing/thrust &nbsp;<b>B</b> fire &nbsp;<b>S</b> shelter &nbsp;<b>V</b> spear<br><b>F</b> bandage &nbsp;<b>H</b> herb &nbsp;<b>K</b> cook &nbsp;<b>P</b> pause</div>
+      <button class="btn" id="btn-start" type="button">Start surviving</button>
+      <div class="fine">No runs yet — make the first one count.</div>
+    </div>
+  </div>
+
+  <div id="overlay-pause" class="overlay">
+    <div class="card">
+      <div class="eyebrow">PAUSED</div>
+      <h1>Take a breath.</h1>
+      <p class="lede" id="pauseObjective">Objective — Gather wood and stone before dark.</p>
+      <div class="keys" style="margin-top:14px"><b>A</b><b>D</b> move &nbsp;<b>E</b> gather &nbsp;<b>Space</b> swing &nbsp;<b>B</b> fire &nbsp;<b>Q</b> wall &nbsp;<b>R</b> trap &nbsp;<b>T</b> torch<br><b>C</b> roast &nbsp;<b>K</b> cook &nbsp;<b>U</b> axe II &nbsp;<b>S</b> shelter &nbsp;<b>F</b> bandage &nbsp;<b>V</b> spear &nbsp;<b>H</b> herb &nbsp;<b>M</b> mute</div>
+      <button class="btn" id="btn-resume" type="button">Back to the clearing</button>
+    </div>
+  </div>
+
+  <div id="overlay-end" class="overlay">
+    <div class="card">
+      <div class="eyebrow" id="endCause">TAKEN BY THE WOLVES</div>
+      <h1>The forest kept you.</h1>
+      <p id="endStats">0 days survived · Score 0 · 0 repelled · 0 gathered</p>
+      <button class="btn" id="btn-restart" type="button">Survive again</button>
+      <button class="btn ghost" id="btn-title" type="button">Title</button>
+    </div>
+  </div>
+
   <script type="module" src="./src/main.js"></script>
+</div>
 </body>
 </html>

@@ -1,939 +1,602 @@
-// Emberwood Survival — world simulation: gathering, crafting, weather, waves, and threats.
-// One job: advance the deterministic fixed-timestep world state (needs, inventory,
-// structures, rain, wolf waves, bear AI, and pooled particles/floats) with zero rendering.
+// Emberwood Survival — world simulation. One clear job: the game rules.
+// Needs, gathering, crafting, combat, wolf/bear AI, waves, weather, dawn.
+// Deterministic: mulberry32(seed); nodes placed on a jittered grid (never
+// rejection sampling, which can hang). Object pools for particles/floaters.
+import { CONFIG, COSTS } from './config.js';
+import { phaseFor } from './state.js';
 
-import { WORLD, DAY, COSTS, WOLF_TYPES, NEEDS, PLAYER, SCORE } from './config.js';
-
-export const SLOT_NAMES = ['Wood', 'Stone', 'Berries', 'Meat', 'Torch', 'Shroom', 'Herb'];
-export const SLOT_KEYS = ['wood', 'stone', 'berries', 'meat', 'torch', 'mushrooms', 'herbs'];
-
-/** Deterministic PRNG (Mulberry32) so seeded runs and screenshots replay identically. */
 export function mulberry32(seed) {
   let a = seed >>> 0;
   return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-/** Return the wave schedule for a given night. Waves escalate across days; Bear joins from Day 3. */
 export function wolfWavePlan(day) {
-  if (day <= 1) {
-    return [{ t: 0, units: ['timber', 'timber'] }];
-  }
-  if (day === 2) {
-    return [
-      { t: 0, units: ['timber', 'prowler'] },
-      { t: 13, units: ['timber', 'prowler'] },
-    ];
-  }
-  if (day === 3) {
-    return [
-      { t: 0, units: ['timber', 'prowler', 'bear'] },
-      { t: 13, units: ['alpha', 'prowler'] },
-    ];
-  }
-  return [
-    { t: 0, units: ['prowler', 'alpha', 'bear'] },
-    { t: 10, units: ['timber', 'prowler', 'alpha'] },
-    { t: 20, units: ['prowler', 'timber'] },
-  ];
+  // Wolves tonight grow with the day; a bear joins from Day 3.
+  return { wolves: 2 + day, bears: day >= 3 ? 1 : 0 };
 }
 
-/** Summarize a night's threat counts for day-start forecasts and HUD badges. */
-export function nightThreatSummary(day) {
-  const plan = wolfWavePlan(day);
-  let wolves = 0;
-  let bears = 0;
-  for (const wave of plan) {
-    for (const u of wave.units) {
-      if (u === 'bear') bears += 1;
-      else wolves += 1;
-    }
-  }
-  return { waves: plan.length, wolves, bears };
-}
-
-/** Deterministic daily weather: Day 1 stays clear; later days bring rainstorms. */
-export function rollWeatherForDay(day, rand) {
-  if (day <= 1) return 'clear';
-  if (day === 2) return rand() < 0.45 ? 'rain' : 'clear';
-  if (day === 3) return 'rain';
-  return rand() < 0.65 ? 'rain' : 'clear';
-}
-
-function buildDayBannerText(day, weather, dawnBonus) {
-  const sum = nightThreatSummary(day);
-  const weatherLabel = weather === 'rain' ? 'Heavy Rain' : 'Clear skies';
-  const threatLabel = `${sum.wolves} ${sum.wolves === 1 ? 'wolf' : 'wolves'}${sum.bears ? ' + Bear' : ''}`;
-  const waveText = sum.waves > 1 ? ` in ${sum.waves} waves` : '';
-  const title = dawnBonus > 0
-    ? `Day ${day} — Dawn! (+${dawnBonus} Dawn Bonus)`
-    : `Day ${day} — ${weather === 'rain' ? 'Rain Forecast' : 'Clear Dawn'}`;
-  const sub = `Forecast: ${weatherLabel} · ${threatLabel}${waveText} tonight`;
-  return { title, sub };
-}
-
-/** Build a fresh, deterministically seeded forest world. */
-export function createWorld(seed) {
-  const rand = mulberry32(seed);
-  const nodes = [];
-  // Four balanced zones of 7 nodes (28 total) guarantee wood, stone, food, and
-  // medicine are scattered evenly across the 2400px forest rather than clumped.
-  const zonePattern = ['oak', 'oak', 'pine', 'rock', 'berry', 'mushroom', 'herb'];
-  const spots = [];
-  for (let i = 0; i < 28; i++) {
-    spots.push(95 + i * ((WORLD.width - 190) / 27) + (rand() - 0.5) * 44);
-  }
-  let idx = 0;
-  for (let z = 0; z < 4; z++) {
-    const bag = [...zonePattern];
-    // Deterministic Fisher-Yates shuffle per zone.
-    for (let j = bag.length - 1; j > 0; j--) {
-      const k = Math.floor(rand() * (j + 1));
-      const tmp = bag[j];
-      bag[j] = bag[k];
-      bag[k] = tmp;
-    }
-    // Trim extra mushrooms/herbs slightly in one zone to keep 8 oaks, 6 pines, 4 rocks, 4 berries, 3 shrooms, 3 herbs.
-    for (const kind of bag) {
-      const maxHits = kind === 'oak' ? 4 : kind === 'pine' ? 3 : kind === 'rock' ? 4 : kind === 'berry' ? 3 : 2;
-      nodes.push({
-        kind,
-        x: spots[idx++],
-        hits: maxHits,
-        maxHits,
-        sway: rand() * Math.PI * 2,
-      });
-    }
-  }
-  // Balance exact node counts across the 28 slots (replace 2 extra mushrooms/herbs with 2 pines, etc.)
-  const counts = { oak: 0, pine: 0, rock: 0, berry: 0, mushroom: 0, herb: 0 };
-  for (const n of nodes) counts[n.kind] += 1;
-  // Rebalance one trailing mushroom/herb into pine/rock if needed? Actually 8 oaks, 4 pines, 4 rocks, 4 berries, 4 mushrooms, 4 herbs is even cleaner (or swap 1 mushroom & 1 herb into 2 pines for 8 oaks, 6 pines, 4 rocks, 4 berries, 3 mushrooms, 3 herbs).
-  let swappedM = 0;
-  let swappedH = 0;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (nodes[i].kind === 'mushroom' && swappedM < 1) {
-      nodes[i].kind = 'pine';
-      nodes[i].hits = 3;
-      nodes[i].maxHits = 3;
-      swappedM += 1;
-    } else if (nodes[i].kind === 'herb' && swappedH < 1) {
-      nodes[i].kind = 'pine';
-      nodes[i].hits = 3;
-      nodes[i].maxHits = 3;
-      swappedH += 1;
-    }
-  }
-
-  const weather = rollWeatherForDay(1, rand);
-  const day1Banner = buildDayBannerText(1, weather, 0);
-
-  return {
-    seed,
-    rand,
-    nodes,
-    time: 0,
-    day: 1,
-    dayT: 0,
-    weather,
-    score: 0,
-    player: {
-      x: WORLD.width / 2,
-      facing: 1,
-      moving: false,
-      swingT: 0,
-      swingAnim: 0,
-      chopT: 0,
-      chopTarget: null,
-      torchT: 0,
-      hurtT: 0,
-      walkTarget: null,
-      sheltered: false,
-    },
-    needs: { health: 100, hunger: 100, warmth: 100 },
-    inv: { wood: 0, stone: 0, berries: 0, meat: 0, torch: 0, mushrooms: 0, herbs: 0 },
-    selected: 0,
-    axe2: false,
-    spear: false,
-    builds: [], // { type: 'fire'|'wall'|'trap'|'shelter', x, hp, maxHp, lit, triggers }
-    wolfPool: Array.from({ length: 14 }, () => ({
-      active: false, variant: 'timber', x: 0, hp: 3, maxHp: 3, state: 'approach',
-      stateT: 0, dir: 1, biteCd: 0, lungeX: 0, hitFlashT: 0, isBear: false,
-    })),
-    particles: Array.from({ length: 260 }, () => ({
-      active: false, kind: 'leaf', x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, size: 3, hue: 0, color: '',
-    })),
-    rainPool: Array.from({ length: 140 }, (_, i) => ({
-      active: true,
-      x: (i * 97) % WORLD.width,
-      y: (i * 67) % WORLD.groundY,
-      len: 14 + (i % 5) * 3,
-      speed: 520 + (i % 4) * 55,
-    })),
-    floats: Array.from({ length: 32 }, () => ({
-      active: false, x: 0, y: 0, vy: -36, life: 0, max: 1.15, text: '', color: '#f7f1e3',
-    })),
-    banner: { text: day1Banner.title, sub: day1Banner.sub, until: 4.0, total: 4.0 },
-    cause: '',
-    kills: 0,
-    bearsRepelled: 0,
-    gathered: 0,
-    nightWolves: 0,
-    waveIndex: 0,
-    waveCount: 1,
-    nightElapsed: 0,
-    shakeT: 0,
-    shakeMag: 0,
-  };
-}
-
-// ---- Spatial & state queries shared with render.js ----
-
-/** Return true when position x sits underneath any built Shelter roof. */
-export function isSheltered(world, x) {
-  for (const b of world.builds) {
-    if (b.type === 'shelter' && Math.abs(b.x - x) <= PLAYER.shelterRadius) return true;
-  }
-  return false;
-}
-
-/** Return the active light/warmth radius of a campfire (shrunk in rain unless sheltered). */
-export function effectiveFireRadius(world, fire) {
-  if (world.weather === 'rain' && !isSheltered(world, fire.x)) {
-    return PLAYER.rainFireRadius;
-  }
-  return PLAYER.fireRadius;
-}
-
-/** Distance to the nearest campfire along with its effective radius and shelter state. */
-export function nearestFireInfo(world, x) {
-  let bestDist = Infinity;
-  let bestRadius = PLAYER.fireRadius;
-  let bestSheltered = false;
-  for (const b of world.builds) {
-    if (b.type !== 'fire') continue;
-    const d = Math.abs(b.x - x);
-    if (d < bestDist) {
-      bestDist = d;
-      bestRadius = effectiveFireRadius(world, b);
-      bestSheltered = isSheltered(world, b.x);
-    }
-  }
-  return { dist: bestDist, radius: bestRadius, sheltered: bestSheltered };
-}
-
-export function nearestFire(world, x) {
-  return nearestFireInfo(world, x).dist;
-}
-
-// ---- Pooled VFX helpers (zero allocations during play) ----
-
-function spawnFloat(world, x, y, text, color) {
-  const slot = world.floats.find((f) => !f.active);
-  if (!slot) return;
-  slot.active = true;
-  slot.x = x;
-  slot.y = y;
-  slot.vy = -38;
-  slot.life = 1.15;
-  slot.max = 1.15;
-  slot.text = text;
-  slot.color = color || '#f7f1e3';
-}
-
-function spawnParticle(world, kind, x, y, vx, vy, life, size, hue, color) {
-  const slot = world.particles.find((p) => !p.active);
-  if (!slot) return;
-  slot.active = true;
-  slot.kind = kind;
-  slot.x = x;
-  slot.y = y;
-  slot.vx = vx;
-  slot.vy = vy;
-  slot.life = life;
-  slot.max = life;
-  slot.size = size;
-  slot.hue = hue || 0;
-  slot.color = color || '';
-}
-
-function spawnBurst(world, count, kind, x, y, speed, color, size) {
-  for (let i = 0; i < count; i++) {
-    const vx = (world.rand() - 0.5) * speed * 2;
-    const vy = -35 - world.rand() * speed;
-    spawnParticle(world, kind, x, y, vx, vy, 0.38 + world.rand() * 0.28, size || 3.2, world.rand(), color);
-  }
-}
-
-function triggerShake(world, mag, dur) {
-  if (mag >= world.shakeMag || world.shakeT <= 0) {
-    world.shakeMag = mag;
-  }
-  world.shakeT = Math.max(world.shakeT, dur);
-}
-
-function setBanner(world, text, sub, seconds) {
-  world.banner = { text, sub: sub || '', until: world.time + seconds, total: seconds };
-}
-
-function payCost(world, cost) {
-  for (const [key, n] of Object.entries(cost)) {
-    if (world.inv[key] < n) return false;
-  }
-  for (const [key, n] of Object.entries(cost)) world.inv[key] -= n;
-  return true;
-}
-
-// ---- Threats & Waves ----
-
-function spawnWaveUnits(world, units, waveNum, totalWaves, audio) {
-  let spawnedBear = false;
-  for (const variant of units) {
-    const slot = world.wolfPool.find((w) => !w.active);
-    if (!slot) break;
-    const type = WOLF_TYPES[variant];
-    slot.active = true;
-    slot.variant = variant;
-    slot.isBear = variant === 'bear';
-    slot.hp = type.hp;
-    slot.maxHp = type.hp;
-    slot.x = world.rand() < 0.5 ? 36 : WORLD.width - 36;
-    slot.state = 'approach';
-    slot.stateT = 0;
-    slot.dir = slot.x < world.player.x ? 1 : -1;
-    slot.biteCd = 0;
-    slot.hitFlashT = 0;
-    if (slot.isBear) spawnedBear = true;
-  }
-  world.nightWolves = world.wolfPool.filter((w) => w.active).length;
-  const heading = totalWaves > 1
-    ? `Night Wave ${waveNum}/${totalWaves}${spawnedBear ? ' — Bear sighted!' : ''}`
-    : 'Night — wolves out.';
-  const sub = spawnedBear
-    ? 'A towering Bear charges straight through walls and firelight!'
-    : `${units.length} ${units.length === 1 ? 'wolf' : 'wolves'} entering the clearing.`;
-  setBanner(world, heading, sub, 3.2);
-  if (audio) audio.play(spawnedBear ? 'bear' : 'howl');
-}
-
-function repelThreat(world, w, audio, parried) {
-  w.active = false;
-  world.kills += 1;
-  if (w.isBear) {
-    world.bearsRepelled += 1;
-    world.score += SCORE.perBear;
-    world.inv.meat = Math.min(world.inv.meat + 3, 99);
-    spawnFloat(world, w.x, WORLD.groundY - 120, 'BEAR FELLED! +3 Meat', '#ffb454');
-    spawnBurst(world, 12, 'chip', w.x, WORLD.groundY - 60, 140, '#ffb454', 4);
-  } else {
-    world.score += SCORE.perRepel;
-    world.inv.meat = Math.min(world.inv.meat + 1, 99);
-    spawnFloat(world, w.x, WORLD.groundY - 90, parried ? 'PARRIED! +1 Meat' : '+1 Meat', '#ffb454');
-    spawnBurst(world, 8, 'chip', w.x, WORLD.groundY - 45, 110, '#ffb454', 3.2);
-  }
-  if (audio) audio.play(parried ? 'parry' : 'repel');
-}
-
-// ---- Fixed-timestep update (1/60s) ----
-
-export function updateWorld(world, input, dt, audio, sm) {
-  const p = world.player;
-  const needs = world.needs;
-
-  // Clock, dawn regrow & bonus, and weather transitions.
-  world.time += dt;
-  world.dayT += dt;
-  if (world.shakeT > 0) world.shakeT = Math.max(0, world.shakeT - dt);
-
-  if (world.dayT >= DAY.total) {
-    const completedDay = world.day;
-    world.dayT -= DAY.total;
-    world.day += 1;
-    const dawnBonus = SCORE.dawnBonusBase + (completedDay - 1) * SCORE.dawnBonusPerDay;
-    world.score += SCORE.perDay + dawnBonus;
-    for (const n of world.nodes) n.hits = n.maxHits;
-    world.weather = rollWeatherForDay(world.day, world.rand);
-    world.waveIndex = 0;
-    world.nightElapsed = 0;
-    const dawn = buildDayBannerText(world.day, world.weather, dawnBonus);
-    setBanner(world, dawn.title, dawn.sub, 3.8);
-    spawnFloat(world, p.x, WORLD.groundY - 135, `+${SCORE.perDay + dawnBonus} Dawn Bonus!`, '#ffb454');
-    spawnBurst(world, 12, 'heal', p.x, WORLD.groundY - 70, 90, '#ffb454', 3.5);
-    if (audio) audio.play('bell');
-  }
-
-  const phase = world.dayT < DAY.day ? 'day' : world.dayT < DAY.day + DAY.dusk ? 'dusk' : 'night';
-  if (phase !== sm.phase) {
-    sm.setPhase(phase);
-    if (phase === 'dusk') {
-      const sum = nightThreatSummary(world.day);
-      const rainNote = world.weather === 'rain' ? ' Rain shrinks unsheltered fires!' : '';
-      setBanner(
-        world,
-        `Dusk — ${sum.wolves} wolves${sum.bears ? ' + Bear' : ''} tonight.`,
-        `Build fires & defenses before dark.${rainNote}`,
-        3.2,
-      );
-    }
-    if (phase === 'night') {
-      world.waveIndex = 0;
-      world.nightElapsed = 0;
-    }
-    if (phase === 'day') {
-      world.waveIndex = 0;
-      world.nightElapsed = 0;
-    }
-  }
-  sm.phaseT += dt;
-
-  // Escalating night waves.
-  if (phase === 'night') {
-    const plan = wolfWavePlan(world.day);
-    world.waveCount = plan.length;
-    while (world.waveIndex < plan.length && world.nightElapsed >= plan[world.waveIndex].t) {
-      const wave = plan[world.waveIndex];
-      world.waveIndex += 1;
-      spawnWaveUnits(world, wave.units, world.waveIndex, plan.length, audio);
-    }
-    world.nightElapsed += dt;
-  }
-
-  // ---- Needs: hunger, warmth (with rain + shelter), health ----
-  needs.hunger = Math.max(0, needs.hunger - NEEDS.hungerDrain * dt);
-  p.sheltered = isSheltered(world, p.x);
-  const fireInfo = nearestFireInfo(world, p.x);
-  const nearFire = fireInfo.dist < fireInfo.radius;
+export function effectiveFireRadius(world) {
   const raining = world.weather === 'rain';
+  if (!raining) return CONFIG.fireRadius;
+  return world.player.sheltered ? CONFIG.fireRadius : 140;
+}
 
-  if (phase === 'night') {
-    if (nearFire) {
-      needs.warmth = Math.min(100, needs.warmth + NEEDS.warmthNearFire * dt);
-    } else if (p.torchT > 0) {
-      const extra = raining && !p.sheltered ? NEEDS.rainWarmthPenalty * 0.6 : 0;
-      needs.warmth = Math.max(0, needs.warmth - (NEEDS.warmthTorchDrain + extra) * dt);
-    } else {
-      const base = fireInfo.dist > 300 ? NEEDS.warmthFarNightDrain : NEEDS.warmthNightDrain;
-      const rainDrain = raining && !p.sheltered ? NEEDS.rainWarmthPenalty : 0;
-      const shield = p.sheltered ? 0.45 : 1.0;
-      needs.warmth = Math.max(0, needs.warmth - (base * shield + rainDrain) * dt);
+function makePool(n, factory) {
+  const arr = [];
+  for (let i = 0; i < n; i++) arr.push(factory());
+  return arr;
+}
+
+export function createWorld(seed = 1) {
+  const rng = mulberry32(seed);
+  const nodes = [];
+  // Jittered grid: 22 slots across 2220px, never overlapping, never hanging.
+  const kinds = ['oak', 'pine', 'rock', 'bush', 'mushroom', 'herb'];
+  const weights = [0.3, 0.25, 0.15, 0.12, 0.1, 0.08];
+  for (let i = 0; i < 22; i++) {
+    const x = 90 + i * 100 + rng() * 60;
+    let r = rng();
+    let kind = kinds[0];
+    for (let k = 0; k < kinds.length; k++) {
+      if (r < weights[k]) { kind = kinds[k]; break; }
+      r -= weights[k];
     }
-  } else if (raining && !p.sheltered && !nearFire) {
-    needs.warmth = Math.max(0, needs.warmth - NEEDS.rainDayDrain * dt);
-  } else {
-    const regen = nearFire ? NEEDS.warmthNearFire : p.sheltered ? NEEDS.shelterWarmthBonus : NEEDS.warmthDayRegen;
-    needs.warmth = Math.min(100, needs.warmth + regen * dt);
+    nodes.push({ kind, x, hp: kind === 'rock' ? 3 : 2, maxHp: kind === 'rock' ? 3 : 2, y: 0 });
   }
-
-  if (needs.hunger <= 0) needs.health -= NEEDS.healthStarve * dt;
-  if (needs.warmth <= 0) needs.health -= NEEDS.healthFreeze * dt;
-  if (needs.hunger > 60 && needs.warmth > 40 && needs.health > 0) {
-    needs.health = Math.min(100, needs.health + NEEDS.healthRegen * dt);
-  }
-
-  if (needs.health <= 0) {
-    needs.health = 0;
-    if (!world.cause) {
-      world.cause = needs.hunger <= 0
-        ? 'Starved in the dark'
-        : needs.warmth <= 0
-          ? (raining ? 'Froze in the storm' : 'Froze in the night')
-          : 'Taken by the wolves';
-    }
-    return 'DIE';
-  }
-
-  if (p.torchT > 0) p.torchT = Math.max(0, p.torchT - dt);
-  if (p.hurtT > 0) p.hurtT = Math.max(0, p.hurtT - dt);
-  if (p.swingT > 0) p.swingT = Math.max(0, p.swingT - dt);
-  if (p.swingAnim > 0) p.swingAnim = Math.max(0, p.swingAnim - dt * 3.4);
-
-  // ---- Movement: keyboard overrides pointer walk target ----
-  let axis = input.axis();
-  if (axis !== 0) p.walkTarget = null;
-  if (input.click && input.click.worldX != null) {
-    p.walkTarget = Math.max(40, Math.min(WORLD.width - 40, input.click.worldX));
-  }
-  if (p.walkTarget != null) {
-    const dx = p.walkTarget - p.x;
-    if (Math.abs(dx) < 6) p.walkTarget = null;
-    else axis = Math.sign(dx);
-  }
-  p.moving = axis !== 0;
-  if (axis !== 0) {
-    p.facing = axis;
-    p.x = Math.max(40, Math.min(WORLD.width - 40, p.x + axis * PLAYER.speed * dt));
-  }
-
-  // ---- Gathering (hold E beside a resource node) ----
-  const chopTime = world.axe2 ? PLAYER.chopTimeAxe2 : PLAYER.chopTime;
-  let target = null;
-  let bestD = Infinity;
-  for (const n of world.nodes) {
-    if (n.hits <= 0) continue;
-    const d = Math.abs(n.x - p.x);
-    if (d < PLAYER.gatherRange && d < bestD) { bestD = d; target = n; }
-  }
-  if (input.isHeld('GATHER') && target) {
-    p.chopTarget = target;
-    p.chopT += dt;
-    if (p.chopT >= chopTime) {
-      p.chopT = 0;
-      target.hits -= 1;
-      const gain = 2;
-      const info = target.kind === 'oak' || target.kind === 'pine'
-        ? { label: 'Wood', key: 'wood', color: '#c9b18a' }
-        : target.kind === 'rock'
-          ? { label: 'Stone', key: 'stone', color: '#aeb4bd' }
-          : target.kind === 'berry'
-            ? { label: 'Berries', key: 'berries', color: '#e85d52' }
-            : target.kind === 'mushroom'
-              ? { label: 'Shrooms', key: 'mushrooms', color: '#e6785e' }
-              : { label: 'Herbs', key: 'herbs', color: '#7dc98a' };
-      world.inv[info.key] = Math.min(world.inv[info.key] + gain, 99);
-      world.gathered += 1;
-      world.score += SCORE.perGather;
-      spawnFloat(world, target.x, WORLD.groundY - 120, `+${gain} ${info.label}`, '#f7f1e3');
-      spawnBurst(world, 7, 'chip', target.x, WORLD.groundY - 75, 95, info.color, 3.5);
-      if (audio) audio.play(target.kind === 'oak' || target.kind === 'pine' || target.kind === 'rock' ? 'chop' : 'pickup');
-      if (target.hits <= 0) {
-        spawnBurst(world, 9, 'chip', target.x, WORLD.groundY - 60, 115, info.color, 4);
-        spawnFloat(world, target.x, WORLD.groundY - 150, 'Depleted — regrows at dawn', '#cfc6ae');
-      }
-    }
-  } else {
-    p.chopT = 0;
-    p.chopTarget = null;
-  }
-
-  // ---- Combat: Axe or Spear (V grants extended reach & stronger thrust) ----
-  if (input.wasPressed('SWING') && p.swingT <= 0) {
-    const hasSpear = world.spear;
-    const range = hasSpear ? PLAYER.spearRange : PLAYER.swingRange;
-    p.swingT = hasSpear
-      ? PLAYER.swingCooldownSpear
-      : world.axe2 ? PLAYER.swingCooldownAxe2 : PLAYER.swingCooldown;
-    p.swingAnim = 1;
-    const dmg = hasSpear ? (world.axe2 ? 3 : 2) : (world.axe2 ? 2 : 1);
-    if (audio) audio.play(hasSpear ? 'spear' : 'swing');
-
-    let hitSomething = false;
-    for (const w of world.wolfPool) {
-      if (!w.active) continue;
-      const dx = w.x - p.x;
-      if (Math.abs(dx) > range || (dx !== 0 && Math.sign(dx) !== p.facing)) continue;
-      hitSomething = true;
-      w.hitFlashT = 0.14;
-      if (w.state === 'telegraph') {
-        if (w.isBear) {
-          // Bears are tanky: parrying their roar staggers and chunks them rather than 1-shotting.
-          w.hp -= dmg + 2;
-          triggerShake(world, 6, 0.18);
-          spawnBurst(world, 10, 'chip', w.x, WORLD.groundY - 70, 125, '#ffb454', 3.5);
-          if (w.hp <= 0) {
-            repelThreat(world, w, audio, true);
-          } else {
-            spawnFloat(world, w.x, WORLD.groundY - 115, `PARRIED! -${dmg + 2}`, '#ffb454');
-            w.state = 'recover';
-            w.stateT = 0;
-            w.x -= w.dir * 38;
-            if (audio) audio.play('parry');
-          }
-          continue;
-        }
-        triggerShake(world, 4, 0.14);
-        repelThreat(world, w, audio, true);
-        continue;
-      }
-      w.hp -= dmg;
-      spawnFloat(world, w.x, WORLD.groundY - (w.isBear ? 110 : 82), `-${dmg}`, '#ff7a6e');
-      spawnBurst(world, 6, 'chip', w.x, WORLD.groundY - 45, 95, '#ff7a6e', 3);
-      if (w.hp <= 0) {
-        repelThreat(world, w, audio, false);
-      } else {
-        w.state = 'recover';
-        w.stateT = 0;
-        w.x -= w.dir * (w.isBear ? 14 : 24);
-      }
-    }
-    if (hitSomething && hasSpear) triggerShake(world, 3, 0.1);
-  }
-
-  // ---- Building & Crafting ----
-  const tryBuild = (action, cost, type) => {
-    if (!input.wasPressed(action)) return;
-    if (!payCost(world, cost)) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Not enough resources', '#ff7a6e');
-      if (audio) audio.play('deny');
-      return;
-    }
-    let bx = Math.max(70, Math.min(WORLD.width - 70, p.x + p.facing * 64));
-    if (type === 'fire') {
-      world.builds.push({ type, x: bx, hp: 99, maxHp: 99, lit: true, triggers: 0 });
-      setBanner(world, 'Campfire lit.', 'Wolves keep back; shelter it from rain with S.', 2.4);
-      spawnBurst(world, 8, 'ember', bx, WORLD.groundY - 30, 80, '#ffb454', 3);
-    } else if (type === 'wall') {
-      world.builds.push({ type, x: bx, hp: PLAYER.wallHp, maxHp: PLAYER.wallHp, lit: false, triggers: 0 });
-      spawnBurst(world, 7, 'chip', bx, WORLD.groundY - 40, 80, '#c9b18a', 3);
-    } else if (type === 'trap') {
-      world.builds.push({ type, x: bx, hp: PLAYER.trapHp, maxHp: PLAYER.trapHp, lit: false, triggers: 0 });
-      spawnBurst(world, 6, 'chip', bx, WORLD.groundY - 18, 70, '#c9b18a', 3);
-    } else if (type === 'shelter') {
-      // Snap neatly over an adjacent campfire if standing beside one, else build right at player.
-      const nearbyFire = world.builds.find((b) => b.type === 'fire' && Math.abs(b.x - p.x) < 75);
-      bx = Math.max(90, Math.min(WORLD.width - 90, nearbyFire ? nearbyFire.x : p.x));
-      world.builds.push({ type, x: bx, hp: 99, maxHp: 99, lit: false, triggers: 0 });
-      setBanner(world, 'Shelter built.', 'Stand under it to stay dry and keep your fire at full radius.', 2.6);
-      spawnFloat(world, bx, WORLD.groundY - 125, 'Shelter built!', '#7dc98a');
-      spawnBurst(world, 10, 'chip', bx, WORLD.groundY - 80, 95, '#c9b18a', 3.5);
-    }
-    if (audio) audio.play('craft');
+  const world = {
+    seed, rng, time: 0, day: 1, dayTime: 0, phase: 'day',
+    weather: 'clear', state: 'title', started: false, overAt: 0, stateChangedAt: 0,
+    player: {
+      x: 1200, y: 0, facing: 1, moving: false, walkPhase: 0,
+      hp: 100, hunger: 100, warmth: 100,
+      axe2: false, spears: 0, spearCd: 0, torchLeft: 0,
+      swingT: 0, swingCd: 0, hurtT: 0, sheltered: false, gatherT: 0, gatherNode: null,
+    },
+    inv: { wood: 0, stone: 0, berries: 0, meat: 0, torch: 0, mushroom: 0, herb: 0 },
+    nodes,
+    fires: [], walls: [], traps: [], shelters: [],
+    wolves: makePool(CONFIG.maxWolves, () => ({
+      active: false, kind: 'timber', x: 0, y: 0, hp: 2, maxHp: 2,
+      state: 'approach', t: 0, facing: -1, walkPhase: 0, flashT: 0, chewT: 0,
+    })),
+    bear: {
+      active: false, x: 0, y: 0, hp: 12, maxHp: 12, state: 'approach', t: 0,
+      facing: -1, walkPhase: 0, flashT: 0, smashT: 0,
+    },
+    projectiles: makePool(4, () => ({ active: false, x: 0, y: 0, vx: 0, dmg: 2 })),
+    particles: makePool(160, () => ({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, color: '#fff', size: 2 })),
+    floaters: makePool(24, () => ({ active: false, x: 0, y: 0, text: '', life: 0, color: '#fff' })),
+    leaves: makePool(40, () => ({ x: 0, y: 0, vy: 0, sway: 0, seed: 0 })),
+    fireflies: makePool(24, () => ({ x: 0, y: 0, phase: 0 })),
+    raindrops: makePool(120, () => ({ x: 0, y: 0, speed: 0 })),
+    score: 0, gathered: 0, repelled: 0, bearsRepelled: 0,
+    wave: { index: 0, total: 0, spawned: 0, timer: 0, bearsSpawned: 0 },
+    shake: 0, cause: '',
+    banner: { title: '', sub: '', t: 0 },
+    forecast: { weather: 'clear', wolves: 3 },
+    muted: false,
   };
-  tryBuild('BUILD_FIRE', COSTS.fire, 'fire');
-  tryBuild('BUILD_WALL', COSTS.wall, 'wall');
-  tryBuild('BUILD_TRAP', COSTS.trap, 'trap');
-  tryBuild('BUILD_SHELTER', COSTS.shelter, 'shelter');
-  p.sheltered = isSheltered(world, p.x);
-
-  // T: light carried torch, or craft + light for 1 wood.
-  if (input.wasPressed('TORCH') && p.torchT <= 0) {
-    if (world.inv.torch > 0) {
-      world.inv.torch -= 1;
-      p.torchT = PLAYER.torchSeconds;
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Torch lit', '#ffb454');
-      if (audio) audio.play('craft');
-    } else if (payCost(world, COSTS.torch)) {
-      p.torchT = PLAYER.torchSeconds;
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Torch crafted & lit', '#ffb454');
-      if (audio) audio.play('craft');
-    } else {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Torch needs 1 Wood', '#ff7a6e');
-      if (audio) audio.play('deny');
-    }
-  }
-
-  // F: Bandage (2 Berries -> heals 30 Health).
-  if (input.wasPressed('BANDAGE')) {
-    if (needs.health >= 100) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Health already full', '#cfc6ae');
-    } else if (!payCost(world, COSTS.bandage)) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Bandage needs 2 Berries', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else {
-      needs.health = Math.min(100, needs.health + NEEDS.bandageHeal);
-      world.score += SCORE.perBandage;
-      spawnFloat(world, p.x, WORLD.groundY - 110, `Bandage +${NEEDS.bandageHeal} HP`, '#7dc98a');
-      spawnBurst(world, 9, 'heal', p.x, WORLD.groundY - 55, 75, '#7dc98a', 3.4);
-      if (audio) audio.play('heal');
-    }
-  }
-
-  // H: Use Herb (1 Herb -> heals 10 Health).
-  if (input.wasPressed('USE_HERB')) {
-    useHerb(world, audio);
-  }
-
-  // C: Roast Meat beside a campfire.
-  if (input.wasPressed('ROAST')) {
-    if (world.inv.meat <= 0) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'No meat — repel a wolf first', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else if (fireInfo.dist > fireInfo.radius + 45) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Stand beside a campfire to roast', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else {
-      world.inv.meat -= 1;
-      needs.hunger = Math.min(100, needs.hunger + NEEDS.roastHunger);
-      needs.health = Math.min(100, needs.health + NEEDS.roastHealth);
-      world.score += SCORE.perRoast;
-      spawnFloat(world, p.x, WORLD.groundY - 110, `Roast +${NEEDS.roastHunger} Hunger`, '#7dc98a');
-      spawnBurst(world, 7, 'ember', p.x, WORLD.groundY - 45, 65, '#ffb454', 3);
-      if (audio) audio.play('cook');
-    }
-  }
-
-  // K: Cook Mushroom beside a campfire (+25 Hunger, zero health penalty).
-  if (input.wasPressed('COOK_SHROOM')) {
-    if (world.inv.mushrooms <= 0) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'No mushrooms gathered', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else if (fireInfo.dist > fireInfo.radius + 45) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Cook mushrooms beside a campfire', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else {
-      world.inv.mushrooms -= 1;
-      needs.hunger = Math.min(100, needs.hunger + NEEDS.mushroomCookHunger);
-      world.score += SCORE.perCookShroom;
-      spawnFloat(world, p.x, WORLD.groundY - 110, `Cooked Shroom +${NEEDS.mushroomCookHunger} Hunger`, '#7dc98a');
-      spawnBurst(world, 7, 'ember', p.x, WORLD.groundY - 45, 65, '#ffb454', 3);
-      if (audio) audio.play('cook');
-    }
-  }
-
-  // V: Spear (4 Wood, 2 Stone -> long reach & higher thrust damage).
-  if (input.wasPressed('CRAFT_SPEAR')) {
-    if (world.spear) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Spear already equipped', '#cfc6ae');
-    } else if (!payCost(world, COSTS.spear)) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Spear needs 4 Wood + 2 Stone', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else {
-      world.spear = true;
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Spear crafted — long reach!', '#ffb454');
-      spawnBurst(world, 9, 'chip', p.x, WORLD.groundY - 55, 90, '#ffb454', 3.5);
-      if (audio) audio.play('craft');
-    }
-  }
-
-  // U: Axe II (6 Wood, 4 Stone -> faster chopping & stronger strikes).
-  if (input.wasPressed('AXE2')) {
-    if (world.axe2) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Axe II already forged', '#cfc6ae');
-    } else if (!payCost(world, COSTS.axe2)) {
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Axe II needs 6 Wood + 4 Stone', '#ff7a6e');
-      if (audio) audio.play('deny');
-    } else {
-      world.axe2 = true;
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Axe II forged — 2x speed & power', '#ffb454');
-      spawnBurst(world, 9, 'chip', p.x, WORLD.groundY - 55, 90, '#ffb454', 3.5);
-      if (audio) audio.play('craft');
-    }
-  }
-
-  // ---- Inventory selection (1–7) and Enter-to-use ----
-  for (let i = 0; i < SLOT_KEYS.length; i++) {
-    if (input.wasPressed(`SLOT_${i + 1}`)) world.selected = i;
-  }
-  if (input.wasPressed('USE')) {
-    const key = SLOT_KEYS[world.selected];
-    if (key === 'berries' && world.inv.berries > 0) {
-      world.inv.berries -= 1;
-      needs.hunger = Math.min(100, needs.hunger + NEEDS.berryHunger);
-      needs.health = Math.min(100, needs.health + NEEDS.berryHealth);
-      spawnFloat(world, p.x, WORLD.groundY - 110, `Berries +${NEEDS.berryHunger} Hunger`, '#7dc98a');
-      if (audio) audio.play('eat');
-    } else if (key === 'meat' && world.inv.meat > 0) {
-      world.inv.meat -= 1;
-      needs.hunger = Math.min(100, needs.hunger + NEEDS.rawMeatHunger);
-      needs.health = Math.max(0, needs.health + NEEDS.rawMeatHealth);
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Raw meat +10 Hunger, -5 HP', '#f2b705');
-      if (audio) audio.play('eat');
-      if (needs.health <= 0) { world.cause = 'Sickened by raw meat'; return 'DIE'; }
-    } else if (key === 'torch' && world.inv.torch > 0 && p.torchT <= 0) {
-      world.inv.torch -= 1;
-      p.torchT = PLAYER.torchSeconds;
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Torch lit', '#ffb454');
-      if (audio) audio.play('craft');
-    } else if (key === 'mushrooms' && world.inv.mushrooms > 0) {
-      world.inv.mushrooms -= 1;
-      needs.hunger = Math.min(100, needs.hunger + NEEDS.mushroomRawHunger);
-      needs.health = Math.max(0, needs.health + NEEDS.mushroomRawHealth);
-      spawnFloat(world, p.x, WORLD.groundY - 110, 'Raw Shroom +10 Hunger, -5 HP', '#f2b705');
-      if (audio) audio.play('eat');
-      if (needs.health <= 0) { world.cause = 'Poisoned by raw mushrooms'; return 'DIE'; }
-    } else if (key === 'herbs') {
-      useHerb(world, audio);
-    }
-  }
-
-  // ---- Threats (Wolves + Bear) ----
-  const died = updateThreats(world, dt, audio);
-  if (died) return died;
-
-  // ---- Particles, Rain, Floating Text ----
-  updateParticles(world, dt, phase);
-  if (world.banner && world.time > world.banner.until) world.banner = null;
-  return null;
+  for (const l of world.leaves) { l.x = rng() * 2400; l.y = rng() * 400; l.vy = 20 + rng() * 30; l.sway = rng() * 6.28; l.seed = rng() * 6.28; }
+  for (const f of world.fireflies) { f.x = rng() * 2400; f.y = 300 + rng() * 220; f.phase = rng() * 6.28; }
+  for (const r of world.raindrops) { r.x = rng() * 1280; r.y = rng() * 720; r.speed = 500 + rng() * 300; }
+  startDay(world, true);
+  return world;
 }
 
-function useHerb(world, audio) {
-  const p = world.player;
-  const needs = world.needs;
-  if (world.inv.herbs <= 0) {
-    spawnFloat(world, p.x, WORLD.groundY - 110, 'No herbs gathered', '#ff7a6e');
-    if (audio) audio.play('deny');
-    return;
+export function startDay(world, first = false) {
+  const plan = wolfWavePlan(world.day);
+  world.forecast = {
+    weather: world.day >= 2 && world.rng() < 0.35 ? 'rain' : 'clear',
+    wolves: plan.wolves,
+  };
+  world.weather = world.forecast.weather;
+  const dawn = world.weather === 'rain' ? 'Rainy Dawn' : 'Clear Dawn';
+  world.banner = {
+    title: `Day ${world.day} — ${dawn}`,
+    sub: `Forecast: ${world.weather === 'rain' ? 'Rain' : 'Clear skies'} · ${plan.wolves} wolves tonight`,
+    t: 4,
+  };
+  // Dawn regrows everything; dawn bonus after the first day.
+  for (const n of world.nodes) n.hp = n.maxHp;
+  if (!first) {
+    world.score += CONFIG.dawnBonus;
+    addFloater(world, world.player.x, 420, `+${CONFIG.dawnBonus} DAWN BONUS`, '#f2c14e');
   }
-  if (needs.health >= 100) {
-    spawnFloat(world, p.x, WORLD.groundY - 110, 'Health already full', '#cfc6ae');
-    return;
-  }
-  world.inv.herbs -= 1;
-  needs.health = Math.min(100, needs.health + NEEDS.herbHeal);
-  spawnFloat(world, p.x, WORLD.groundY - 110, `Herb +${NEEDS.herbHeal} HP`, '#7dc98a');
-  spawnBurst(world, 7, 'heal', p.x, WORLD.groundY - 55, 65, '#7dc98a', 3);
-  if (audio) audio.play('heal');
 }
 
-function updateThreats(world, dt, audio) {
+function addFloater(world, x, y, text, color) {
+  const f = world.floaters.find((o) => !o.active) || world.floaters[0];
+  f.active = true; f.x = x; f.y = y; f.text = text; f.life = 1.4; f.color = color;
+}
+
+function burst(world, x, y, color, n = 10, speed = 90) {
+  let made = 0;
+  for (const p of world.particles) {
+    if (made >= n) break;
+    if (p.active) continue;
+    p.active = true;
+    p.x = x; p.y = y;
+    const a = Math.random() * 6.283;
+    const s = speed * (0.4 + Math.random() * 0.8);
+    p.vx = Math.cos(a) * s;
+    p.vy = Math.sin(a) * s - 40;
+    p.life = p.max = 0.5 + Math.random() * 0.4;
+    p.color = color;
+    p.size = 2 + Math.random() * 2;
+    made++;
+  }
+}
+
+function nearestFire(world, x) {
+  let best = null;
+  let bd = 1e9;
+  for (const f of world.fires) {
+    const d = Math.abs(f.x - x);
+    if (d < bd) { bd = d; best = f; }
+  }
+  return { fire: best, dist: bd };
+}
+
+function hasItems(inv, cost) {
+  return Object.entries(cost).every(([k, v]) => (inv[k] || 0) >= v);
+}
+function payItems(inv, cost) {
+  for (const [k, v] of Object.entries(cost)) inv[k] -= v;
+}
+
+function spawnWolf(world, kind) {
+  const w = world.wolves.find((o) => !o.active);
+  if (!w) return;
+  const fromLeft = Math.random() < 0.5;
+  w.active = true;
+  w.kind = kind;
+  w.x = fromLeft ? -40 : CONFIG.worldWidth + 40;
+  w.y = 0;
+  w.maxHp = kind === 'alpha' ? 6 : kind === 'prowler' ? 1 : 2;
+  w.hp = w.maxHp;
+  w.state = 'approach';
+  w.t = 0;
+  w.facing = fromLeft ? 1 : -1;
+  w.flashT = 0;
+}
+
+function spawnBear(world) {
+  const b = world.bear;
+  if (b.active) return;
+  const fromLeft = Math.random() < 0.5;
+  b.active = true;
+  b.x = fromLeft ? -60 : CONFIG.worldWidth + 60;
+  b.hp = b.maxHp = 12;
+  b.state = 'approach';
+  b.t = 0;
+  b.facing = fromLeft ? 1 : -1;
+  b.flashT = 0;
+}
+
+function hurtPlayer(world, dmg, cause, audio) {
   const p = world.player;
-  for (const w of world.wolfPool) {
+  if (p.hurtT > 0) return;
+  p.hp = Math.max(0, p.hp - dmg);
+  p.hurtT = 0.6;
+  world.shake = Math.max(world.shake, 10);
+  world.cause = cause;
+  if (audio) audio.hurt();
+  burst(world, p.x, 500, '#d95763', 12, 140);
+  if (p.hp <= 0) {
+    world.state = 'over';
+    world.overAt = world.time;
+  }
+}
+
+function damageWolf(world, w, dmg, audio) {
+  w.hp -= dmg;
+  w.flashT = 0.18;
+  if (audio) audio.hit();
+  burst(world, w.x, 520, '#ffffff', 8, 120);
+  if (w.hp <= 0) {
+    w.active = false;
+    world.repelled++;
+    world.score += 20;
+    world.inv.meat += 1;
+    addFloater(world, w.x, 470, '+20 REPELLED · +1 MEAT', '#7fce5a');
+  }
+}
+
+function updateWolves(world, dt, audio) {
+  const p = world.player;
+  const fireR = effectiveFireRadius(world);
+  const { fire, dist: fireDist } = nearestFire(world, p.x);
+  const nearFire = fire && fireDist < fireR;
+  for (const w of world.wolves) {
     if (!w.active) continue;
-    const type = WOLF_TYPES[w.variant];
-    const fireInfo = nearestFireInfo(world, w.x);
-    const inFirelight = fireInfo.dist < fireInfo.radius;
-    const dist = Math.abs(w.x - p.x);
-    w.stateT += dt;
-    if (w.hitFlashT > 0) w.hitFlashT = Math.max(0, w.hitFlashT - dt);
-    w.dir = w.x < p.x ? 1 : -1;
-
-    // Spike traps damage threats that step onto them.
-    for (const b of world.builds) {
-      if (b.type !== 'trap' || b.hp <= 0) continue;
-      if (Math.abs(w.x - b.x) < 30) {
-        b.hp -= 1;
-        b.triggers += 1;
-        w.hp -= 2;
-        w.hitFlashT = 0.14;
-        spawnFloat(world, w.x, WORLD.groundY - 85, 'Trap! -2', '#ff7a6e');
-        spawnBurst(world, 6, 'chip', w.x, WORLD.groundY - 25, 80, '#ff7a6e', 3);
-        if (w.hp <= 0) { repelThreat(world, w, audio, false); break; }
-        w.state = 'recover';
-        w.stateT = 0;
+    w.t += dt;
+    w.flashT = Math.max(0, w.flashT - dt);
+    const dx = p.x - w.x;
+    const adx = Math.abs(dx);
+    const dir = dx === 0 ? 1 : Math.sign(dx);
+    w.facing = dir;
+    const speed = w.kind === 'prowler' ? CONFIG.prowlerSpeed : w.kind === 'alpha' ? CONFIG.alphaSpeed : CONFIG.wolfSpeed;
+    const inFire = fire && Math.abs(w.x - fire.x) < fireR;
+    // Wolves will not enter firelight — except the alpha.
+    const blocked = inFire && w.kind !== 'alpha' && w.state !== 'flee';
+    if (w.state === 'flee') {
+      w.x -= dir * 260 * dt;
+      if (Math.abs(w.x - p.x) > 700) w.active = false;
+    } else if (w.state === 'approach') {
+      if (!blocked) {
+        w.x += dir * speed * dt;
+        w.walkPhase += dt * 10;
+      }
+      if (adx < 240) { w.state = 'pace'; w.t = 0; }
+    } else if (w.state === 'pace') {
+      w.x += dir * speed * 0.35 * dt;
+      if (w.t > 2.2 + Math.random() * 0.8) { w.state = 'telegraph'; w.t = 0; if (audio) audio.howl(); }
+    } else if (w.state === 'telegraph') {
+      if (w.t > 0.6) { w.state = 'lunge'; w.t = 0; }
+    } else if (w.state === 'lunge') {
+      w.x += dir * CONFIG.wolfLungeSpeed * dt;
+      if (adx < 46) {
+        hurtPlayer(world, w.kind === 'alpha' ? 14 : w.kind === 'prowler' ? 6 : 8, 'Taken by the wolves', audio);
+        w.state = 'recover'; w.t = 0;
+      } else if (w.t > 0.4) { w.state = 'recover'; w.t = 0; }
+    } else if (w.state === 'recover') {
+      if (w.t > 1) { w.state = 'approach'; w.t = 0; }
+    }
+    // Walls: a wolf in the way stops and chews.
+    for (const wall of world.walls) {
+      if (wall.hp > 0 && Math.abs(w.x - wall.x) < 42 && w.state !== 'flee') {
+        w.chewT += dt;
+        if (w.chewT > 1.2) {
+          w.chewT = 0;
+          wall.hp -= 1;
+          if (audio) audio.hit();
+          burst(world, wall.x, 520, '#8b5e3c', 6, 70);
+        }
       }
     }
-    if (!w.active) continue;
-
-    // Walls block approaching threats: wolves chew through in 3 bites, Bear smashes in 2 hits!
-    const wall = world.builds.find((b) => b.type === 'wall' && b.hp > 0 && Math.abs(b.x - w.x) < (w.isBear ? 34 : 26));
-    if (wall && (w.state === 'approach' || w.state === 'lunge')) {
-      if (w.stateT > 0.95) {
-        w.stateT = 0;
-        wall.hp -= type.wallDmg;
-        if (w.isBear) triggerShake(world, 6, 0.18);
-        spawnBurst(world, 6, 'chip', wall.x, WORLD.groundY - 40, 85, '#c9b18a', 3);
-        if (wall.hp <= 0) {
-          spawnFloat(world, wall.x, WORLD.groundY - 110, w.isBear ? 'Bear smashed wall!' : 'Wall broken!', '#ff7a6e');
-          if (audio) audio.play('wallBreak');
-        } else {
-          if (audio) audio.play('chop');
-        }
+    // Spike traps.
+    for (const trap of world.traps) {
+      if (trap.armed && Math.abs(w.x - trap.x) < 30) {
+        trap.armed = false;
+        damageWolf(world, w, 2, audio);
+        addFloater(world, trap.x, 480, '-2 TRAP', '#f2c14e');
       }
-      continue;
     }
-
-    switch (w.state) {
-      case 'approach': {
-        const ignoreFire = w.variant === 'alpha' || w.isBear;
-        const speed = type.speed * (inFirelight && !ignoreFire ? 0.4 : 1);
-        w.x += w.dir * speed * dt;
-        if (dist < (w.isBear ? 185 : 240) || (inFirelight && !ignoreFire)) {
-          w.state = 'pace';
-          w.stateT = 0;
-        }
-        break;
-      }
-      case 'pace': {
-        w.x += w.dir * (w.isBear ? 18 : 26) * dt * Math.sin(w.stateT * 1.4);
-        if (w.stateT > type.pace) {
-          w.state = 'telegraph';
-          w.stateT = 0;
-          if (audio) audio.play(w.isBear ? 'bear' : 'snarl');
-        }
-        break;
-      }
-      case 'telegraph': {
-        const windowDur = w.isBear ? 0.72 : 0.6;
-        if (w.stateT > windowDur) {
-          w.state = 'lunge';
-          w.stateT = 0;
-          w.lungeX = p.x;
-          triggerShake(world, w.isBear ? 6 : 3.5, 0.15);
-        }
-        break;
-      }
-      case 'lunge': {
-        const lungeDir = w.lungeX >= w.x ? 1 : -1;
-        w.x += lungeDir * type.speed * (w.isBear ? 2.8 : 3.1) * dt;
-        if (Math.abs(w.x - p.x) < (w.isBear ? 52 : 42)) {
-          p.hurtT = 0.55;
-          world.needs.health = Math.max(0, world.needs.health - type.bite);
-          world.cause = w.isBear ? 'Taken by the Bear' : 'Taken by the wolves';
-          triggerShake(world, w.isBear ? 13 : 9, 0.28);
-          spawnFloat(world, p.x, WORLD.groundY - 110, `-${type.bite} ${w.isBear ? 'Maul!' : 'Bite!'}`, '#ff7a6e');
-          if (audio) audio.play('hurt');
-          w.state = 'recover';
-          w.stateT = 0;
-          if (world.needs.health <= 0) return 'DIE';
-        } else if (w.stateT > 0.55) {
-          w.state = 'recover';
-          w.stateT = 0;
-        }
-        break;
-      }
-      case 'recover': {
-        w.x -= w.dir * 40 * dt;
-        if (w.stateT > 1.0) { w.state = 'approach'; w.stateT = 0; }
-        break;
-      }
-      default:
-        break;
+    // Torch light keeps wolves 50px off.
+    if (p.torchLeft > 0 && adx < 50 && w.state !== 'flee') {
+      w.x -= dir * 120 * dt;
     }
-    if (w.x < 10 || w.x > WORLD.width - 10) w.active = false;
+    void nearFire;
   }
-  return null;
+  world.walls = world.walls.filter((w) => w.hp > 0);
 }
 
-function updateParticles(world, dt, phase) {
+function updateBear(world, dt, audio) {
+  const b = world.bear;
+  if (!b.active) return;
   const p = world.player;
-  const want = phase === 'night' ? 'firefly' : 'leaf';
-  const activeCount = world.particles.filter((pt) => pt.active && pt.kind === want).length;
-  if (activeCount < 26 && world.rand() < 0.35) {
-    const x = Math.max(0, Math.min(WORLD.width, p.x + (world.rand() - 0.5) * 1400));
-    if (want === 'leaf') {
-      spawnParticle(world, 'leaf', x, -10, -14 - world.rand() * 22, 26 + world.rand() * 30, 9, 4 + world.rand() * 3, world.rand(), '');
-    } else {
-      spawnParticle(world, 'firefly', x, WORLD.groundY - 60 - world.rand() * 260, (world.rand() - 0.5) * 16, -8 - world.rand() * 10, 6, 2.5, 0, '');
-    }
+  b.t += dt;
+  b.flashT = Math.max(0, b.flashT - dt);
+  const dx = p.x - b.x;
+  const dir = dx === 0 ? 1 : Math.sign(dx);
+  b.facing = dir;
+  if (b.state === 'approach') {
+    b.x += dir * CONFIG.bearSpeed * dt;
+    b.walkPhase += dt * 6;
+    if (Math.abs(dx) < 300) { b.state = 'pace'; b.t = 0; }
+  } else if (b.state === 'pace') {
+    b.x += dir * 30 * dt;
+    if (b.t > 1.6) { b.state = 'telegraph'; b.t = 0; if (audio) audio.roar(); }
+  } else if (b.state === 'telegraph') {
+    if (b.t > 0.7) { b.state = 'lunge'; b.t = 0; }
+  } else if (b.state === 'lunge') {
+    b.x += dir * 300 * dt;
+    if (Math.abs(dx) < 56) {
+      hurtPlayer(world, 20, 'Taken by the bear', audio);
+      b.state = 'recover'; b.t = 0;
+    } else if (b.t > 0.5) { b.state = 'recover'; b.t = 0; }
+  } else if (b.state === 'recover') {
+    if (b.t > 1.2) { b.state = 'approach'; b.t = 0; }
   }
-
-  for (const b of world.builds) {
-    if (b.type !== 'fire') continue;
-    const wet = world.weather === 'rain' && !isSheltered(world, b.x);
-    if (world.rand() < (wet ? 0.14 : 0.25)) {
-      spawnParticle(world, 'ember', b.x + (world.rand() - 0.5) * 24, WORLD.groundY - (wet ? 32 : 46), (world.rand() - 0.5) * 12, -34 - world.rand() * 26, 1.1, 2.5, 0, '');
-    }
-  }
-
-  // Update pooled rain drops and spawn ground/roof splashes during rain.
-  if (world.weather === 'rain') {
-    for (const r of world.rainPool) {
-      r.x -= r.speed * 0.22 * dt;
-      r.y += r.speed * dt;
-      const shelteredRoof = isSheltered(world, r.x) && r.y >= WORLD.groundY - 104 && r.y <= WORLD.groundY - 92;
-      if (shelteredRoof || r.y >= WORLD.groundY) {
-        const hitY = shelteredRoof ? WORLD.groundY - 102 : WORLD.groundY;
-        if (world.rand() < 0.12) {
-          spawnParticle(world, 'splash', r.x, hitY, (world.rand() - 0.5) * 36, -24 - world.rand() * 22, 0.22, 2, 0, '');
-        }
-        r.y = -20 - world.rand() * 90;
-        r.x = Math.max(0, Math.min(WORLD.width, p.x + (world.rand() - 0.5) * 1600));
+  for (const wall of world.walls) {
+    if (wall.hp > 0 && Math.abs(b.x - wall.x) < 48) {
+      b.smashT += dt;
+      if (b.smashT > 1.5) {
+        b.smashT = 0;
+        wall.hp -= 2;
+        world.shake = Math.max(world.shake, 8);
+        if (audio) audio.hit();
+        burst(world, wall.x, 520, '#8b5e3c', 10, 100);
       }
-      if (r.x < 0) r.x += WORLD.width;
     }
   }
+  for (const trap of world.traps) {
+    if (trap.armed && Math.abs(b.x - trap.x) < 34) {
+      trap.armed = false;
+      b.hp -= 2;
+      b.flashT = 0.18;
+      addFloater(world, trap.x, 480, '-2 TRAP', '#f2c14e');
+      if (b.hp <= 0) {
+        b.active = false;
+        world.bearsRepelled++;
+        world.repelled++;
+        world.score += 60;
+        world.inv.meat += 3;
+        addFloater(world, b.x, 460, '+60 BEAR REPELLED · +3 MEAT', '#f2c14e');
+      }
+    }
+  }
+}
 
+function tryGather(world, dt, input, audio) {
+  const p = world.player;
+  let best = null;
+  let bd = CONFIG.gatherRange;
+  for (const n of world.nodes) {
+    if (n.hp <= 0) continue;
+    const d = Math.abs(n.x - p.x);
+    if (d < bd) { bd = d; best = n; }
+  }
+  if (input.isHeld('gather') && best) {
+    if (p.gatherNode !== best) { p.gatherNode = best; p.gatherT = 0; }
+    p.gatherT += dt;
+    if (p.gatherT >= CONFIG.gatherTime) {
+      p.gatherT = 0;
+      best.hp -= 1;
+      const yields = { oak: ['wood', 2], pine: ['wood', 2], rock: ['stone', 2], bush: ['berries', 3], mushroom: ['mushroom', 2], herb: ['herb', 2] };
+      const [key, amt] = yields[best.kind];
+      world.inv[key] += amt;
+      world.gathered += amt;
+      world.score += 5;
+      addFloater(world, best.x, 460, `+${amt} ${key.toUpperCase()}`, '#ffffff');
+      burst(world, best.x, 520, '#e8a83e', 10, 90);
+      if (audio) audio.chop();
+    }
+  } else {
+    p.gatherNode = null;
+    p.gatherT = 0;
+  }
+  return best;
+}
+
+function tryCraft(world, input, audio) {
+  const p = world.player;
+  const inv = world.inv;
+  const { fire, dist } = nearestFire(world, p.x);
+  const nearFire = fire && dist < 140;
+  const place = (dx) => Math.max(60, Math.min(CONFIG.worldWidth - 60, p.x + dx));
+  const acts = [
+    ['fire', () => hasItems(inv, COSTS.fire) && (payItems(inv, COSTS.fire), world.fires.push({ x: place(50) }), true)],
+    ['wall', () => hasItems(inv, COSTS.wall) && (payItems(inv, COSTS.wall), world.walls.push({ x: place(70), hp: 3 }), true)],
+    ['trap', () => hasItems(inv, COSTS.trap) && (payItems(inv, COSTS.trap), world.traps.push({ x: place(60), armed: true }), true)],
+    ['torch', () => hasItems(inv, COSTS.torch) && (payItems(inv, COSTS.torch), inv.torch += 1, p.torchLeft = CONFIG.torchSeconds, true)],
+    ['axe2', () => !p.axe2 && hasItems(inv, COSTS.axe2) && (payItems(inv, COSTS.axe2), p.axe2 = true, true)],
+    ['shelter', () => hasItems(inv, COSTS.shelter) && (payItems(inv, COSTS.shelter), world.shelters.push({ x: place(0) }), true)],
+    ['bandage', () => hasItems(inv, COSTS.bandage) && (payItems(inv, COSTS.bandage), p.hp = Math.min(100, p.hp + 30), true)],
+    ['spear', () => hasItems(inv, COSTS.spear) && (payItems(inv, COSTS.spear), p.spears += 1, true)],
+    ['herb', () => inv.herb > 0 && (inv.herb -= 1, p.hp = Math.min(100, p.hp + 10), true)],
+  ];
+  for (const [key, fn] of acts) {
+    if (input.wasPressed(key)) {
+      if (fn()) {
+        if (audio) audio.build();
+        addFloater(world, p.x, 440, key.toUpperCase() + ' READY', '#7fce5a');
+      }
+    }
+  }
+  if (input.wasPressed('roast')) {
+    if (inv.meat > 0 && nearFire) {
+      inv.meat -= 1;
+      p.hunger = Math.min(100, p.hunger + 50);
+      if (audio) audio.cook();
+      addFloater(world, p.x, 440, '+50 HUNGER · ROASTED', '#ffd23e');
+    }
+  }
+  if (input.wasPressed('cook')) {
+    if (inv.mushroom > 0 && nearFire) {
+      inv.mushroom -= 1;
+      p.hunger = Math.min(100, p.hunger + 25);
+      if (audio) audio.cook();
+      addFloater(world, p.x, 440, '+25 HUNGER · COOKED', '#ffd23e');
+    }
+  }
+}
+
+function trySwing(world, input, audio) {
+  const p = world.player;
+  p.swingCd = Math.max(0, p.swingCd - 1 / 60);
+  p.spearCd = Math.max(0, p.spearCd - 1 / 60);
+  if (!input.wasPressed('swing') || p.swingCd > 0) return;
+  const dmg = p.axe2 ? CONFIG.axe2Damage : CONFIG.axeDamage;
+  p.swingT = 0.28;
+  p.swingCd = p.axe2 ? 0.3 : 0.45;
+  if (audio) audio.swing();
+  const range = CONFIG.axeRange;
+  const hx = p.x + p.facing * range * 0.6;
+  let parried = false;
+  for (const w of world.wolves) {
+    if (!w.active) continue;
+    if (Math.abs(w.x - hx) < range * 0.6 + 30) {
+      if (w.state === 'telegraph') {
+        w.state = 'flee';
+        w.t = 0;
+        world.inv.meat += 1;
+        world.score += 25;
+        parried = true;
+        addFloater(world, w.x, 460, '+25 PARRY!', '#f2c14e');
+        if (audio) audio.parry();
+      } else {
+        damageWolf(world, w, dmg, audio);
+      }
+    }
+  }
+  const b = world.bear;
+  if (b.active && Math.abs(b.x - hx) < range * 0.6 + 40) {
+    b.hp -= dmg;
+    b.flashT = 0.18;
+    if (audio) audio.hit();
+    if (b.hp <= 0) {
+      b.active = false;
+      world.bearsRepelled++;
+      world.repelled++;
+      world.score += 60;
+      world.inv.meat += 3;
+      addFloater(world, b.x, 460, '+60 BEAR REPELLED · +3 MEAT', '#f2c14e');
+    }
+  }
+  void parried;
+}
+
+function trySpearThrust(world, input, audio) {
+  const p = world.player;
+  if (!input.wasPressed('spear') || p.spears <= 0 || p.spearCd > 0) return;
+  p.spears -= 1;
+  p.spearCd = 0.9;
+  p.swingT = 0.3;
+  if (audio) audio.swing();
+  const hx = p.x + p.facing * CONFIG.spearRange * 0.6;
+  for (const w of world.wolves) {
+    if (!w.active) continue;
+    if (Math.abs(w.x - hx) < CONFIG.spearRange * 0.6 + 30) damageWolf(world, w, CONFIG.spearDamage, audio);
+  }
+  const b = world.bear;
+  if (b.active && Math.abs(b.x - hx) < CONFIG.spearRange * 0.6 + 40) {
+    b.hp -= CONFIG.spearDamage;
+    b.flashT = 0.18;
+    if (b.hp <= 0) {
+      b.active = false;
+      world.bearsRepelled++;
+      world.repelled++;
+      world.score += 60;
+      world.inv.meat += 3;
+      addFloater(world, b.x, 460, '+60 BEAR REPELLED · +3 MEAT', '#f2c14e');
+    }
+  }
+}
+
+export function updateWorld(world, input, audio, dt) {
+  const p = world.player;
+  world.time += dt;
+  world.banner.t = Math.max(0, world.banner.t - dt);
+  world.shake = Math.max(0, world.shake - dt * 26);
+  p.hurtT = Math.max(0, p.hurtT - dt);
+  p.swingT = Math.max(0, p.swingT - dt);
+  if (p.torchLeft > 0) p.torchLeft -= dt;
+
+  // Day clock.
+  world.dayTime += dt;
+  if (world.dayTime >= CONFIG.dayLength) {
+    world.dayTime = 0;
+    world.day += 1;
+    startDay(world);
+    if (audio) audio.dawn();
+  }
+  world.phase = phaseFor(world.dayTime, CONFIG);
+
+  // Movement.
+  let mx = 0;
+  if (input.isHeld('left')) mx -= 1;
+  if (input.isHeld('right')) mx += 1;
+  p.moving = mx !== 0;
+  if (mx !== 0) {
+    p.facing = mx;
+    p.x = Math.max(40, Math.min(CONFIG.worldWidth - 40, p.x + mx * CONFIG.playerSpeed * dt));
+    p.walkPhase += dt * 11;
+  }
+
+  // Needs.
+  const night = world.phase === 'night';
+  const raining = world.weather === 'rain';
+  const { fire, dist: fireDist } = nearestFire(world, p.x);
+  const fireR = effectiveFireRadius(world);
+  const nearFire = fire && fireDist < fireR;
+  p.sheltered = world.shelters.some((s) => Math.abs(s.x - p.x) < 90);
+  p.hunger = Math.max(0, p.hunger - (night ? 1.1 : 0.9) * dt);
+  let warmDrain = night ? 1.6 : 0.4;
+  if (raining && !p.sheltered) warmDrain += 1.2;
+  if (nearFire) warmDrain = -6;
+  if (p.torchLeft > 0) warmDrain -= 2;
+  p.warmth = Math.max(0, Math.min(100, p.warmth - warmDrain * dt));
+  if (p.hunger <= 0) { p.hp = Math.max(0, p.hp - 2 * dt); world.cause = 'Starved in the clearing'; }
+  if (p.warmth <= 0) { p.hp = Math.max(0, p.hp - 2 * dt); world.cause = 'Froze in the dark'; }
+  if (p.hp <= 0 && world.state !== 'over') {
+    world.state = 'over';
+    world.overAt = world.time;
+    if (!world.cause) world.cause = 'Taken by the night';
+  }
+
+  // Night waves: spawn the night's wolves in groups, bear from Day 3.
+  const plan = wolfWavePlan(world.day);
+  if (night) {
+    world.wave.total = Math.ceil(plan.wolves / 3);
+    if (world.wave.index === 0) {
+      world.wave.index = 1;
+      world.wave.timer = 0.5;
+      world.wave.spawned = 0;
+      world.wave.bearsSpawned = 0;
+    }
+    world.wave.timer -= dt;
+    if (world.wave.timer <= 0 && world.wave.spawned < plan.wolves) {
+      const n = Math.min(3, plan.wolves - world.wave.spawned);
+      for (let i = 0; i < n; i++) {
+        const kind = world.day >= 3 && Math.random() < 0.25 ? 'alpha' : world.day >= 2 && Math.random() < 0.4 ? 'prowler' : 'timber';
+        spawnWolf(world, kind);
+        world.wave.spawned++;
+      }
+      world.wave.index = Math.min(world.wave.total, world.wave.index + 1);
+      world.wave.timer = 8;
+    }
+    if (plan.bears > world.wave.bearsSpawned && world.dayTime > CONFIG.daySeconds + 12) {
+      spawnBear(world);
+      world.wave.bearsSpawned++;
+    }
+  } else {
+    world.wave.index = 0;
+    world.wave.spawned = 0;
+  }
+
+  tryGather(world, dt, input, audio);
+  tryCraft(world, input, audio);
+  trySwing(world, input, audio);
+  trySpearThrust(world, input, audio);
+  updateWolves(world, dt, audio);
+  updateBear(world, dt, audio);
+
+  // Particles, floaters, ambience.
   for (const pt of world.particles) {
     if (!pt.active) continue;
     pt.life -= dt;
     if (pt.life <= 0) { pt.active = false; continue; }
     pt.x += pt.vx * dt;
     pt.y += pt.vy * dt;
-    if (pt.kind === 'chip') pt.vy += 260 * dt;
-    if (pt.kind === 'leaf') pt.x += Math.sin(pt.life * 6 + pt.size) * 14 * dt;
-    if (pt.kind === 'firefly') pt.x += Math.sin(pt.life * 3) * 10 * dt;
-    if (pt.y > WORLD.groundY + 6) pt.active = false;
+    pt.vy += 260 * dt;
   }
-
-  for (const f of world.floats) {
+  for (const f of world.floaters) {
     if (!f.active) continue;
     f.life -= dt;
-    f.y += f.vy * dt;
-    f.vy *= 0.96;
+    f.y -= 34 * dt;
     if (f.life <= 0) f.active = false;
   }
+  for (const l of world.leaves) {
+    if (world.phase === 'night') continue;
+    l.y += l.vy * dt;
+    l.x += Math.sin(world.time + l.seed) * 22 * dt;
+    if (l.y > 560) { l.y = -10; l.x = 60 + Math.random() * 2280; }
+  }
+  for (const f of world.fireflies) {
+    f.phase += dt;
+    f.x += Math.sin(f.phase * 0.7) * 12 * dt;
+    f.y += Math.cos(f.phase * 0.5) * 8 * dt;
+  }
+  for (const r of world.raindrops) {
+    r.y += r.speed * dt;
+    r.x -= 60 * dt;
+    if (r.y > 720) { r.y = -20; r.x = Math.random() * 1400; }
+  }
+  if (audio) audio.updateAmbience(dt, raining, nearFire);
 }
