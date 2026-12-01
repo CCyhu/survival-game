@@ -52,13 +52,20 @@ export function createRenderer(canvas) {
     view.y = (height - FIELD.height * view.scale) / 2;
   }
 
-  function text(value, x, y, size, color, align, weight) {
+  function text(value, x, y, size, color, align, weight, outline) {
     const key = `${weight || ''}${size}`;
     if (!fonts.has(key)) fonts.set(key, `${weight ? weight + ' ' : ''}${size}px ${FONT}`);
     context.font = fonts.get(key);
     context.fillStyle = color;
     context.textAlign = align || 'left';
     context.textBaseline = 'alphabetic';
+    if (outline) {
+      // Dark outline so light text stays readable against a bright sky.
+      context.strokeStyle = outline;
+      context.lineWidth = Math.max(3, size / 5);
+      context.lineJoin = 'round';
+      context.strokeText(value, x, y);
+    }
     context.fillText(value, x, y);
   }
 
@@ -429,7 +436,7 @@ export function createRenderer(canvas) {
     context.textAlign = 'center';
     for (const f of state.floats) {
       context.globalAlpha = Math.max(0, Math.min(1, f.life));
-      text(f.text, f.x, f.y, 19, f.color, 'center', '700');
+      text(f.text, f.x, f.y, 19, f.color, 'center', '700', 'rgba(24, 16, 6, 0.9)');
     }
     context.globalAlpha = 1;
   }
