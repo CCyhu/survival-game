@@ -1,3 +1,4 @@
+// The entry point of the Emberwood Survival game.
 // Emberwood Survival — entrypoint. My own program, written for this entry:
 // it copies the playable game and its screenshots into the output directory
 // and writes the dossier the kit's library builds from them, byte for byte.
