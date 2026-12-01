@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Emberwood Survival v5.0</title>
+<title>Emberwood Survival v6.1</title>
 <link rel="icon" href="data:,">
 <style>
-  /* Emberwood Survival v5.0 — chunky pixel-art wood & ember HUD (system fonts only, zero network). */
+  /* Emberwood Survival v6.0 — refined pixel-art wood & ember HUD (system fonts only, zero network). */
   :root {
-    --wood-bg: #2b1c12;
+    --wood-bg: #2a1b12;
     --wood-face: #3a2618;
-    --wood-slot: #20140d;
-    --wood-hi: #7a5232;
-    --wood-lo: #180f09;
-    --edge: #120b07;
+    --wood-slot: #1e130c;
+    --wood-hi: #805736;
+    --wood-lo: #160d08;
+    --edge: #110a07;
     --ink: #fff4dc;
     --ink-dim: #d8c3a0;
     --accent: #ffc94a;
@@ -53,20 +53,20 @@
     display: block;
     flex-shrink: 0;
   }
-  /* Chunky wood-and-iron pixel panel matching the world sprites. */
+  /* Ornate bevelled wood-and-iron pixel panel matching the world sprites. */
   .px-panel {
-    background: rgba(43, 28, 18, 0.94);
+    background: rgba(42, 27, 18, 0.94);
     border: 3px solid var(--edge);
     box-shadow:
       inset 2px 2px 0 var(--wood-hi),
       inset -2px -2px 0 var(--wood-lo),
-      0 4px 0 rgba(10, 6, 4, 0.72);
+      0 4px 0 rgba(9, 6, 4, 0.78);
   }
   .px-text {
     text-shadow: 2px 2px 0 var(--edge);
   }
 
-  /* Top status bar: Day/Phase, Weather, Wave, 3 Segmented Need Bars, Score. */
+  /* Top status bar: Day/Phase, Weather, Wave, 3 Segmented Need Bars, Campfire Fuel, Score. */
   #hud-top {
     position: absolute;
     top: 8px;
@@ -75,20 +75,20 @@
     height: 54px;
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 0 12px;
+    gap: 11px;
+    padding: 0 11px;
     font-variant-numeric: tabular-nums;
     z-index: 3;
   }
   .phase-box {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     white-space: nowrap;
   }
-  #icon-phase { width: 28px; height: 28px; }
+  #icon-phase { width: 26px; height: 26px; }
   #dayLabel {
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 900;
     letter-spacing: 0.03em;
     color: var(--ink);
@@ -97,8 +97,8 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 8px;
-    font-size: 12px;
+    padding: 3px 7px;
+    font-size: 11px;
     font-weight: 900;
     letter-spacing: 0.06em;
     background: var(--wood-slot);
@@ -113,7 +113,7 @@
     border-color: #0e1624;
   }
   .tag.rain img { display: block; }
-  #weatherPill img { width: 18px; height: 14px; display: none; }
+  #weatherPill img { width: 17px; height: 13px; display: none; }
   #waveLabel {
     background: #4e1c16;
     color: var(--accent);
@@ -123,17 +123,22 @@
     flex: 1;
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
     min-width: 0;
   }
   .need {
     flex: 1;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
   }
-  .need img { width: 26px; height: 24px; }
+  .need.fuel-need {
+    flex: 0.78;
+    padding-left: 8px;
+    border-left: 2px solid rgba(128, 87, 54, 0.55);
+  }
+  .need img { width: 24px; height: 22px; }
   .bar-wrap {
     flex: 1;
     display: flex;
@@ -145,7 +150,7 @@
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    font-size: 10px;
+    font-size: 9px;
     font-weight: 900;
     letter-spacing: 0.08em;
     color: var(--ink-dim);
@@ -153,19 +158,17 @@
   }
   .bar {
     position: relative;
-    height: 16px;
+    height: 15px;
     background: #140c08;
     border: 2px solid var(--edge);
-    box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.7);
+    box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.72);
     overflow: hidden;
   }
   .bar i {
     display: block;
     height: 100%;
-    transition: width 140ms ease-out;
-    box-shadow: inset 0 3px 0 rgba(255, 255, 255, 0.28), inset 0 -3px 0 rgba(0, 0, 0, 0.3);
+    box-shadow: inset 0 3px 0 rgba(255, 255, 255, 0.28), inset 0 -3px 0 rgba(0, 0, 0, 0.32);
   }
-  /* Crisp 5-segment pixel ticks overlaid on every meter. */
   .bar::after {
     content: "";
     position: absolute;
@@ -178,12 +181,19 @@
     pointer-events: none;
   }
   .need b {
-    font-size: 20px;
+    font-size: 18px;
     font-weight: 900;
-    min-width: 3ch;
+    min-width: 2.8ch;
     text-align: right;
     color: var(--ink);
   }
+  @keyframes warnPulse {
+    0%, 100% { filter: brightness(1); }
+    50% { filter: brightness(1.38) drop-shadow(0 0 6px rgba(255, 78, 66, 0.8)); }
+  }
+  .need.warn { animation: warnPulse 700ms ease-in-out infinite; }
+  .need.warn b { color: var(--danger); }
+
   #scoreBox {
     display: flex;
     flex-direction: column;
@@ -198,22 +208,46 @@
     gap: 5px;
     line-height: 1;
   }
-  #icon-score { width: 20px; height: 20px; }
+  #icon-score { width: 19px; height: 19px; }
   #scoreNum {
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 900;
     color: var(--accent);
   }
   #weaponBadge {
     font-size: 10px;
     font-weight: 900;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.05em;
     color: var(--ink-dim);
     margin-top: 2px;
     min-height: 12px;
   }
 
-  /* Compact Radar minimap under top-right of HUD bar. */
+  /* Compact Daily Objective Pill (top-left under HUD bar during play, never overlaps title card). */
+  #goalPill {
+    position: absolute;
+    top: 68px;
+    left: 10px;
+    display: none;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    font-size: 11px;
+    font-weight: 900;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+    z-index: 3;
+  }
+  #goalPill .dot {
+    width: 8px;
+    height: 8px;
+    background: var(--accent);
+    border: 2px solid var(--edge);
+  }
+  #goalPill.done { color: var(--good); }
+  #goalPill.done .dot { background: var(--good); }
+
+  /* Compact Radar minimap & Mute/Pause controls under top-right of HUD bar. */
   #radar {
     position: absolute;
     top: 68px;
@@ -236,11 +270,15 @@
     border: 2px solid var(--edge);
     image-rendering: pixelated;
   }
-
-  #btn-mute {
+  #top-controls {
     position: absolute;
     top: 124px;
     right: 10px;
+    display: flex;
+    gap: 6px;
+    z-index: 3;
+  }
+  .mini-btn {
     font: inherit;
     font-size: 11px;
     font-weight: 900;
@@ -248,27 +286,27 @@
     color: var(--ink);
     padding: 4px 10px;
     cursor: pointer;
-    z-index: 3;
+    transition: transform 90ms ease, background 120ms ease, color 120ms ease;
   }
-  #btn-mute:hover { background: var(--wood-face); color: var(--accent); }
+  .mini-btn:hover { background: var(--wood-face); color: var(--accent); transform: translateY(-1px); }
+  .mini-btn:active { transform: translateY(1px); }
 
-  /* Day / Wave forecast banner (top center, never obscures characters). */
+  /* Animated Day / Wave forecast banner (top center with easeOutBack slide). */
   #banner {
     position: absolute;
     top: 68px;
     left: 50%;
-    transform: translate(-50%, -10px);
+    transform: translate(-50%, -14px) scale(0.96);
     padding: 7px 22px;
     text-align: center;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 220ms ease, transform 220ms ease;
+    transition: opacity 240ms ease, transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
     z-index: 3;
-    border-color: var(--edge);
   }
-  #banner.show { opacity: 1; transform: translate(-50%, 0); }
+  #banner.show { opacity: 1; transform: translate(-50%, 0) scale(1); }
   #bannerTitle {
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 900;
     letter-spacing: 0.05em;
     color: var(--accent);
@@ -280,7 +318,7 @@
     margin-top: 1px;
   }
 
-  /* Bottom dock: 7-slot pixel inventory + 2-row pixel craft bar. */
+  /* Bottom dock: 7-slot pixel inventory + 6x2 survival craft bar. */
   #dock {
     position: absolute;
     left: 10px;
@@ -298,7 +336,7 @@
   }
   .slot {
     position: relative;
-    width: 64px;
+    width: 63px;
     height: 76px;
     background: var(--wood-slot);
     border: 2px solid var(--edge);
@@ -308,7 +346,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 5px 2px 4px;
-    transition: transform 110ms ease-out, border-color 140ms ease;
+    transition: border-color 140ms ease, background 140ms ease;
   }
   .slot.sel {
     border-color: var(--accent);
@@ -316,8 +354,8 @@
   }
   .slot.bump {
     border-color: var(--accent);
-    background: #3d2a16;
-    box-shadow: 0 0 10px rgba(255, 201, 74, 0.55), inset 0 0 0 1px var(--accent);
+    background: #3f2b16;
+    box-shadow: 0 0 12px rgba(255, 201, 74, 0.62), inset 0 0 0 1px var(--accent);
   }
   .slot img { width: 32px; height: 28px; object-fit: contain; }
   .slot .nm {
@@ -356,17 +394,21 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
-    transition: transform 100ms ease, opacity 140ms ease, border-color 140ms ease;
+    transition: transform 120ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 140ms ease, border-color 140ms ease, background 120ms ease;
     overflow: hidden;
   }
-  .craft-btn:hover { background: #4c3320; border-color: var(--accent); }
+  .craft-btn.ready {
+    border-color: #6f5228;
+    box-shadow: inset 1px 1px 0 #9c723c, inset -1px -1px 0 var(--wood-lo);
+  }
+  .craft-btn:hover { background: #4f3622; border-color: var(--accent); transform: translateY(-1px); }
   .craft-btn:active { transform: translateY(1px); }
   .craft-btn.dim { opacity: 0.44; }
   .craft-btn.pulse {
     border-color: var(--accent);
-    background: #5c3d18;
-    transform: scale(1.06);
-    box-shadow: 0 0 12px rgba(255, 201, 74, 0.7);
+    background: #614118;
+    transform: scale(1.07);
+    box-shadow: 0 0 14px rgba(255, 201, 74, 0.78);
   }
   .craft-btn img { width: 20px; height: 20px; object-fit: contain; }
   .craft-key {
@@ -402,15 +444,14 @@
     white-space: nowrap;
   }
 
-  /* Smooth fade + slide overlays (title / pause / game over). Transitions enable
-     once boot settles (.anim) so initial ?shot= loads never show a half-faded ghost. */
+  /* Smooth fade + easeOutBack slide overlays (title / pause / game over). */
   .overlay {
     position: absolute;
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(10, 8, 14, 0.42);
+    background: rgba(10, 8, 16, 0.44);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -418,39 +459,45 @@
   }
   .overlay.anim { transition: opacity 220ms ease, visibility 220ms ease; }
   .overlay.show { opacity: 1; visibility: visible; pointer-events: auto; }
-  .card { transform: translateY(-10px); }
-  .overlay.anim .card { transition: transform 220ms ease; }
-  .overlay.show .card { transform: translateY(0); }
+  .card { transform: translateY(-12px) scale(0.97); }
+  .overlay.anim .card { transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+  .overlay.show .card { transform: translateY(0) scale(1); }
 
-  /* Title overlay: compact upper-left card, NO dark full-screen veil so the cover scene shines! */
+  /* Title overlay: sleek compact upper-left ornate card — NO dark veil so cover twilight shines! */
   #overlay-title {
     background: transparent;
     align-items: flex-start;
     justify-content: flex-start;
-    padding: 72px 0 0 16px;
+    padding: 70px 0 0 14px;
   }
   #overlay-title .card {
-    width: 416px;
-    padding: 16px 18px 16px;
+    width: 396px;
+    padding: 14px 16px;
     text-align: left;
+    border-color: var(--edge);
+    box-shadow:
+      inset 2px 2px 0 #94663c,
+      inset -2px -2px 0 var(--wood-lo),
+      0 0 0 2px rgba(255, 164, 62, 0.16),
+      0 6px 0 rgba(9, 6, 4, 0.8);
   }
   .title-head {
     display: flex;
     align-items: center;
     gap: 10px;
   }
-  #title-icon { width: 34px; height: 34px; }
+  #title-icon { width: 32px; height: 32px; }
   .eyebrow {
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 900;
     letter-spacing: 0.14em;
     color: var(--accent);
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
   }
   .ver-pill {
-    background: #5c2814;
+    background: #612914;
     color: var(--accent);
     border: 2px solid var(--edge);
     padding: 1px 6px;
@@ -458,75 +505,75 @@
     letter-spacing: 0.08em;
   }
   .card h1 {
-    font-size: 30px;
+    font-size: 28px;
     font-weight: 900;
-    line-height: 1.08;
-    margin: 4px 0 8px;
+    line-height: 1.06;
+    margin: 3px 0 6px;
     color: var(--ink);
   }
   .card p.lede {
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--ink-dim);
-    line-height: 1.4;
+    line-height: 1.38;
   }
   .pillars {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 6px;
-    margin: 10px 0;
+    gap: 5px;
+    margin: 9px 0;
   }
   .pillars div {
     background: var(--wood-slot);
     border: 2px solid var(--edge);
-    padding: 6px 7px;
-    font-size: 11px;
+    padding: 5px 6px;
+    font-size: 10px;
     line-height: 1.3;
     color: var(--ink-dim);
   }
   .pillars b {
     display: block;
     color: var(--accent);
-    font-size: 11px;
+    font-size: 10px;
     letter-spacing: 0.06em;
     margin-bottom: 2px;
   }
   .keys {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--ink-dim);
-    line-height: 1.85;
+    line-height: 1.8;
   }
   .keys b {
     display: inline-block;
     background: var(--wood-slot);
     border: 2px solid var(--edge);
     box-shadow: inset 1px 1px 0 var(--wood-hi);
-    padding: 0 6px;
+    padding: 0 5px;
     margin: 0 2px;
     color: var(--accent);
     font-weight: 900;
-    font-size: 11px;
+    font-size: 10px;
   }
   .btn-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: 12px;
+    margin-top: 10px;
   }
   .btn {
     font: inherit;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 900;
     letter-spacing: 0.04em;
     color: #1c1008;
     background: var(--accent);
     border: 3px solid var(--edge);
     box-shadow: inset 2px 2px 0 #fff1b0, inset -2px -2px 0 #c98618, 0 3px 0 var(--edge);
-    padding: 9px 22px;
+    padding: 8px 20px;
     cursor: pointer;
-    transition: transform 90ms ease, background 120ms ease;
+    transition: transform 110ms cubic-bezier(0.34, 1.56, 0.64, 1), background 120ms ease;
   }
-  .btn:hover { background: #ffd870; transform: translateY(-1px); }
+  .btn:hover { background: #ffd870; transform: translateY(-2px); }
   .btn:active { transform: translateY(2px); }
   .btn.ghost {
     background: var(--wood-face);
@@ -536,41 +583,59 @@
   .btn.ghost:hover { background: #4e3420; color: var(--accent); }
   .hint-mini { font-size: 11px; font-weight: 700; color: var(--ink-dim); }
 
-  /* Pause card: compact centered pixel panel. */
+  /* Pause card */
   #overlay-pause .card {
-    width: 540px;
-    padding: 20px 24px;
+    width: 572px;
+    padding: 18px 22px;
     text-align: center;
   }
   #overlay-pause .btn-row { justify-content: center; }
 
-  /* Game Over overlay: compact upper-center card so the night world & creatures remain visible below! */
+  /* Game Over overlay: compact upper-center pixel card with 6-tile stats grid, leaving the misty battlefield clear below! */
   #overlay-end {
-    background: rgba(8, 6, 14, 0.24);
+    background: rgba(8, 6, 16, 0.20);
     align-items: flex-start;
     justify-content: center;
-    padding-top: 76px;
+    padding-top: 72px;
   }
   #overlay-end .card {
-    width: 556px;
-    padding: 16px 22px 18px;
+    width: 590px;
+    padding: 14px 20px 16px;
     text-align: center;
   }
-  #endCause { color: var(--danger); justify-content: center; font-size: 13px; }
-  #overlay-end h1 { font-size: 28px; margin: 4px 0 6px; }
-  #endStats {
-    font-size: 14px;
-    font-weight: 800;
-    color: var(--ink);
+  #endCause { color: var(--danger); justify-content: center; font-size: 12px; }
+  #overlay-end h1 { font-size: 26px; margin: 3px 0 8px; }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 5px;
+    margin: 6px 0 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-cell {
     background: var(--wood-slot);
     border: 2px solid var(--edge);
-    padding: 7px 10px;
-    margin: 8px 0 4px;
-    font-variant-numeric: tabular-nums;
+    box-shadow: inset 1px 1px 0 #442d1c;
+    padding: 5px 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+  }
+  .stat-cell span {
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.06em;
+    color: var(--ink-dim);
+  }
+  .stat-cell b {
+    font-size: 16px;
+    font-weight: 900;
+    color: var(--accent);
   }
   #overlay-end .btn-row { justify-content: center; }
 
-  .btn:focus-visible, #btn-mute:focus-visible, .craft-btn:focus-visible {
+  .btn:focus-visible, .mini-btn:focus-visible, .craft-btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
@@ -589,7 +654,7 @@
     </div>
 
     <div class="needs-group">
-      <div class="need">
+      <div class="need" id="need-hp">
         <img id="icon-hp" class="px-ico" alt="HP">
         <div class="bar-wrap">
           <div class="bar-cap"><span>HEALTH</span></div>
@@ -597,7 +662,7 @@
         </div>
         <b id="hpNum" class="px-text">100</b>
       </div>
-      <div class="need">
+      <div class="need" id="need-hunger">
         <img id="icon-hunger" class="px-ico" alt="Hunger">
         <div class="bar-wrap">
           <div class="bar-cap"><span>HUNGER</span></div>
@@ -605,13 +670,21 @@
         </div>
         <b id="hungerNum" class="px-text">100</b>
       </div>
-      <div class="need">
+      <div class="need" id="need-warmth">
         <img id="icon-warmth" class="px-ico" alt="Warmth">
         <div class="bar-wrap">
           <div class="bar-cap"><span>WARMTH</span></div>
           <div class="bar"><i id="warmthBar"></i></div>
         </div>
         <b id="warmthNum" class="px-text">100</b>
+      </div>
+      <div class="need fuel-need" id="need-fuel">
+        <img id="icon-fuel" class="px-ico" alt="Fuel">
+        <div class="bar-wrap">
+          <div class="bar-cap"><span>FIRE FUEL</span></div>
+          <div class="bar"><i id="fuelBar"></i></div>
+        </div>
+        <b id="fuelNum" class="px-text">--</b>
       </div>
     </div>
 
@@ -624,12 +697,17 @@
     </div>
   </div>
 
+  <div id="goalPill" class="px-panel px-text"><span class="dot"></span><span id="goalText">GOAL: Light a Campfire (B)</span></div>
+
   <div id="radar" class="px-panel">
     <span id="radarLabel" class="px-text">CLEARING SAFE</span>
     <canvas id="radarCanvas" width="224" height="24"></canvas>
   </div>
 
-  <button id="btn-mute" class="px-panel px-text" type="button">SFX: ON (M)</button>
+  <div id="top-controls">
+    <button id="btn-help" class="mini-btn px-panel px-text" type="button">PAUSE (P)</button>
+    <button id="btn-mute" class="mini-btn px-panel px-text" type="button">SFX (M)</button>
+  </div>
 
   <div id="banner" class="px-panel">
     <div id="bannerTitle" class="px-text"></div>
@@ -649,17 +727,17 @@
 
     <div id="craftbar" class="px-panel">
       <button type="button" class="craft-btn" id="craft-fire"><span class="craft-key">B</span><img id="craft-ico-fire" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">FIRE</span><span class="craft-cost">5W 3S</span></span></button>
-      <button type="button" class="craft-btn" id="craft-wall"><span class="craft-key">Q</span><img id="craft-ico-wall" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">WALL</span><span class="craft-cost">4W</span></span></button>
+      <button type="button" class="craft-btn" id="craft-wall"><span class="craft-key">Q</span><img id="craft-ico-wall" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name" id="wallBtnName">WALL</span><span class="craft-cost" id="wallBtnCost">4W/3S</span></span></button>
       <button type="button" class="craft-btn" id="craft-trap"><span class="craft-key">R</span><img id="craft-ico-trap" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">TRAP</span><span class="craft-cost">3W 2S</span></span></button>
       <button type="button" class="craft-btn" id="craft-shelter"><span class="craft-key">S</span><img id="craft-ico-shelter" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">SHELTER</span><span class="craft-cost">8W 4S</span></span></button>
       <button type="button" class="craft-btn" id="craft-spear"><span class="craft-key">V</span><img id="craft-ico-spear" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">SPEAR</span><span class="craft-cost">4W 2S</span></span></button>
       <button type="button" class="craft-btn" id="craft-axe2"><span class="craft-key">U</span><img id="craft-ico-axe2" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">AXE II</span><span class="craft-cost">6W 4S</span></span></button>
       <button type="button" class="craft-btn" id="craft-torch"><span class="craft-key">T</span><img id="craft-ico-torch" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">TORCH</span><span class="craft-cost">1W</span></span></button>
+      <button type="button" class="craft-btn" id="craft-stoke"><span class="craft-key">G</span><img id="craft-ico-stoke" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">STOKE</span><span class="craft-cost">2W +45</span></span></button>
       <button type="button" class="craft-btn" id="craft-bandage"><span class="craft-key">F</span><img id="craft-ico-bandage" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">BANDAGE</span><span class="craft-cost">2B</span></span></button>
       <button type="button" class="craft-btn" id="craft-herb"><span class="craft-key">H</span><img id="craft-ico-herb" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">HERB</span><span class="craft-cost">+10HP</span></span></button>
       <button type="button" class="craft-btn" id="craft-roast"><span class="craft-key">C</span><img id="craft-ico-roast" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">ROAST</span><span class="craft-cost">1 MEAT</span></span></button>
       <button type="button" class="craft-btn" id="craft-cook"><span class="craft-key">K</span><img id="craft-ico-cook" class="px-ico" alt=""><span class="craft-meta"><span class="craft-name">COOK</span><span class="craft-cost">1 SHRM</span></span></button>
-      <button type="button" class="craft-btn" id="btn-help"><span class="craft-key">P</span><span class="craft-meta"><span class="craft-name">PAUSE</span><span class="craft-cost">CONTROLS</span></span></button>
     </div>
   </div>
 
@@ -668,17 +746,17 @@
       <div class="title-head">
         <img id="title-icon" class="px-ico" alt="">
         <div>
-          <div class="eyebrow">AUTUMN FOREST SURVIVAL <span class="ver-pill" id="versionBadge">v5.0</span></div>
+          <div class="eyebrow">AUTUMN FOREST SURVIVAL <span class="ver-pill" id="versionBadge">v6.1</span></div>
           <h1 class="px-text">Emberwood Survival</h1>
         </div>
       </div>
-      <p class="lede">Gather wood &amp; stone before dark, build fires and shelters against rain, and parry escalating wolf packs and the Day 3 Bear.</p>
+      <p class="lede">Gather wood &amp; stone, stoke burning campfires, reinforce walls to Stone II, and parry wolf packs &amp; the Day 3 Bear.</p>
       <div class="pillars">
-        <div><b>GATHER</b>Hold E on oaks, pines, stone, berries, shrooms &amp; herbs.</div>
-        <div><b>BUILD</b>Fire (B), Wall (Q), Trap (R), Shelter (S), Spear (V), Axe II (U).</div>
-        <div><b>DEFEND</b>Space to swing or parry red “!” wolf lunges!</div>
+        <div><b>GATHER</b>Hold E on oaks, pines, rocks, berries, shrooms &amp; herbs.</div>
+        <div><b>BUILD &amp; STOKE</b>Fire (B), Stoke (G), Wall/Stone II (Q), Shelter (S), Trap (R).</div>
+        <div><b>PARRY COMBO</b>Space on red “!” lunges for slow-mo ring burst &amp; bonus!</div>
       </div>
-      <div class="keys"><b>A</b><b>D</b> Move &nbsp;<b>E</b> Gather &nbsp;<b>Space</b> Swing/Parry &nbsp;<b>P</b> Pause</div>
+      <div class="keys" style="white-space:nowrap"><b>A</b><b>D</b> Move <b>E</b> Gather <b>Space</b> Parry <b>G</b> Stoke <b>P</b> Pause</div>
       <div class="btn-row">
         <button class="btn" id="btn-start" type="button">START SURVIVING</button>
         <span class="hint-mini">Press Enter or Space</span>
@@ -688,12 +766,12 @@
 
   <div id="overlay-pause" class="overlay">
     <div class="card px-panel">
-      <div class="eyebrow" style="justify-content:center" id="pauseVersion">EMBERWOOD SURVIVAL v5.0</div>
+      <div class="eyebrow" style="justify-content:center" id="pauseVersion">EMBERWOOD SURVIVAL v6.1</div>
       <h1 class="px-text">PAUSED</h1>
       <p class="lede" id="pauseObjective">Objective: Gather wood and stone before dark.</p>
-      <div class="keys" style="margin-top:12px">
-        <b>A</b><b>D</b> Move &nbsp;<b>E</b> Gather &nbsp;<b>Space</b> Swing/Parry &nbsp;<b>B</b> Fire &nbsp;<b>Q</b> Wall &nbsp;<b>R</b> Trap &nbsp;<b>T</b> Torch<br>
-        <b>C</b> Roast &nbsp;<b>K</b> Cook &nbsp;<b>U</b> Axe II &nbsp;<b>S</b> Shelter &nbsp;<b>F</b> Bandage &nbsp;<b>V</b> Spear &nbsp;<b>H</b> Herb &nbsp;<b>M</b> Mute
+      <div class="keys" style="margin-top:11px">
+        <b>A</b><b>D</b> Move &nbsp;<b>E</b> Gather &nbsp;<b>Space</b> Swing/Parry &nbsp;<b>B</b> Fire &nbsp;<b>G</b> Stoke (+45% Fuel) &nbsp;<b>Q</b> Wall / Stone II<br>
+        <b>R</b> Trap &nbsp;<b>S</b> Shelter &nbsp;<b>V</b> Spear &nbsp;<b>U</b> Axe II &nbsp;<b>T</b> Torch &nbsp;<b>C</b> Roast &nbsp;<b>K</b> Cook &nbsp;<b>F</b> Bandage &nbsp;<b>H</b> Herb &nbsp;<b>M</b> Mute
       </div>
       <div class="btn-row">
         <button class="btn" id="btn-resume" type="button">BACK TO CLEARING</button>
@@ -705,7 +783,14 @@
     <div class="card px-panel">
       <div class="eyebrow" id="endCause">TAKEN BY THE BEAR</div>
       <h1 class="px-text">The forest kept you.</h1>
-      <p id="endStats">0 days survived · Score 0 · 0 repelled · 0 gathered</p>
+      <div class="stats-grid">
+        <div class="stat-cell"><span>DAYS</span><b id="statDays" class="px-text">0</b></div>
+        <div class="stat-cell"><span>SCORE</span><b id="statScore" class="px-text">0</b></div>
+        <div class="stat-cell"><span>REPELLED</span><b id="statKills" class="px-text">0</b></div>
+        <div class="stat-cell"><span>PARRIES</span><b id="statParries" class="px-text">0</b></div>
+        <div class="stat-cell"><span>CRAFTED</span><b id="statCrafted" class="px-text">0</b></div>
+        <div class="stat-cell"><span>GATHERED</span><b id="statGathered" class="px-text">0</b></div>
+      </div>
       <div class="btn-row">
         <button class="btn" id="btn-restart" type="button">SURVIVE AGAIN</button>
         <button class="btn ghost" id="btn-title" type="button">TITLE</button>

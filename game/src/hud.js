@@ -1,12 +1,25 @@
-// Pixel-art HUD & radar controller: populates sprite icons, updates segmented meters, inventory bumps, craft pulses and minimap.
+// Pixel-art HUD & radar controller: smoothly lerped meters, ticking score, fire-fuel indicator, daily objective pill,
+// easeOutBack inventory slot pops, dynamic stone-wall upgrade craft prompt, parry combo badge and minimap.
 import { CONFIG, ITEMS, RECIPES, TOKENS, VERSION } from './config.js';
 import { spriteDataUrl } from './pixelart.js';
+import { easeOutBack, lerp } from './easing.js';
+import { nearestFire, nearestUpgradeableWall } from './world.js';
 
 const hudCache = {};
 const slotElCache = {};
 const craftElCache = {};
 const iconUrls = {};
 let stageEl = null;
+
+// Smoothly lerped display state for meters & score (snaps on first paint so ?shot= renders exact values immediately).
+const display = {
+  ready: false,
+  hp: 100,
+  hunger: 100,
+  warmth: 100,
+  fuel: 100,
+  score: 0,
+};
 
 function setText(id, value) {
   if (hudCache[id] === value) return;
@@ -35,7 +48,10 @@ function setClass(el, cls, on) {
   el.classList.toggle(cls, on);
 }
 
-// Stamp baked pixel icons into DOM <img> elements once at startup (pure data: URIs, zero network).
+export function resetHudDisplay() {
+  display.ready = false;
+}
+
 export function initHud(icons, onCraftClick) {
   stageEl = document.getElementById('stage');
   for (const [k, spr] of Object.entries(icons)) {
@@ -48,6 +64,7 @@ export function initHud(icons, onCraftClick) {
   setImg('icon-hp', 'heart');
   setImg('icon-hunger', 'drumstick');
   setImg('icon-warmth', 'flame');
+  setImg('icon-fuel', 'fire');
   setImg('icon-phase', 'sun');
   setImg('icon-weather', 'rain');
   setImg('icon-score', 'star');
@@ -71,7 +88,6 @@ export function initHud(icons, onCraftClick) {
   if (pauseVer) pauseVer.textContent = `EMBERWOOD SURVIVAL ${VERSION}`;
 }
 
-// Map each inventory slot's DOM box into canvas screen coordinates (1280x720) for flying pickup popups.
 export function getInventorySlotCenters() {
   const out = {};
   const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
@@ -101,7 +117,6 @@ function drawRadar(world, cam) {
   const W = rc.width;
   const H = rc.height;
   rctx.clearRect(0, 0, W, H);
-  // Dark forest strip background + ground line.
   rctx.fillStyle = '#18110c';
   rctx.fillRect(0, 0, W, H);
   rctx.fillStyle = '#3c291c';
@@ -109,28 +124,33 @@ function drawRadar(world, cam) {
 
   const mapX = (x) => Math.round((x / CONFIG.worldWidth) * (W - 8)) + 4;
 
-  // Visible zoomed camera bracket on the radar so players see how wide their viewport is.
   if (cam) {
     const vx0 = mapX(cam.x);
     const vx1 = mapX(cam.x + cam.viewWorldW);
     rctx.fillStyle = 'rgba(255, 226, 150, 0.14)';
     rctx.fillRect(vx0, 2, Math.max(4, vx1 - vx0), H - 4);
-    rctx.strokeStyle = 'rgba(255, 201, 74, 0.55)';
+    rctx.strokeStyle = 'rgba(255, 201, 74, 0.58)';
     rctx.lineWidth = 1;
     rctx.strokeRect(vx0 + 0.5, 1.5, Math.max(4, vx1 - vx0) - 1, H - 3);
   }
 
-  // Shelters (tan ticks), campfires (orange squares), wolves (red blips), bear (big amber square), player (bright white triangle).
   for (const s of world.shelters) {
     rctx.fillStyle = '#d8c08a';
     rctx.fillRect(mapX(s.x) - 2, H - 10, 5, 4);
   }
+  for (const w of world.walls) {
+    rctx.fillStyle = (w.tier || 1) >= 2 ? '#c8d0dc' : '#a8723e';
+    rctx.fillRect(mapX(w.x) - 1, H - 11, 3, 6);
+  }
   for (const f of world.fires) {
     const fx = mapX(f.x);
-    rctx.fillStyle = '#ff8c2e';
+    const lit = (f.fuel ?? CONFIG.fireMaxFuel) > 0;
+    rctx.fillStyle = lit ? '#ff8c2e' : '#6c6870';
     rctx.fillRect(fx - 3, 11, 6, 6);
-    rctx.fillStyle = '#ffd23e';
-    rctx.fillRect(fx - 1, 12, 2, 3);
+    if (lit) {
+      rctx.fillStyle = '#ffd23e';
+      rctx.fillRect(fx - 1, 12, 2, 3);
+    }
   }
   for (const w of world.wolves) {
     if (!w.active) continue;
@@ -176,31 +196,81 @@ export function updateHud(world, cam) {
   setText('waveLabel', waveText);
   if (waveEl) waveEl.style.display = waveText ? 'inline-block' : 'none';
 
-  setBar('hpBar', p.hp, p.hp < 30 ? '#ff3a2a' : TOKENS.health);
-  setText('hpNum', String(Math.ceil(p.hp)));
-  setBar('hungerBar', p.hunger, TOKENS.hunger);
-  setText('hungerNum', String(Math.ceil(p.hunger)));
-  setBar('warmthBar', p.warmth, p.warmth < 30 ? '#68b8ff' : TOKENS.warmth);
-  setText('warmthNum', String(Math.ceil(p.warmth)));
-  setText('scoreNum', String(world.score));
+  // Nearest campfire fuel readout (new v6.0 survival depth system!).
+  const { fire: nearF } = nearestFire(world, p.x, false);
+  const fuelVal = nearF ? Math.round(nearF.fuel ?? CONFIG.fireMaxFuel) : -1;
 
+  // Smoothly lerp bar values during live play; snap cleanly on first frame or frozen shots.
+  if (!display.ready || world.state !== 'playing') {
+    display.hp = p.hp;
+    display.hunger = p.hunger;
+    display.warmth = p.warmth;
+    display.fuel = fuelVal >= 0 ? fuelVal : 0;
+    display.score = world.score;
+    display.ready = true;
+  } else {
+    display.hp = lerp(display.hp, p.hp, 0.22);
+    display.hunger = lerp(display.hunger, p.hunger, 0.22);
+    display.warmth = lerp(display.warmth, p.warmth, 0.22);
+    display.fuel = lerp(display.fuel, fuelVal >= 0 ? fuelVal : 0, 0.22);
+    const sDiff = world.score - display.score;
+    display.score = Math.abs(sDiff) < 1 ? world.score : display.score + sDiff * 0.2;
+  }
+
+  setBar('hpBar', display.hp, p.hp < 30 ? '#ff3a2a' : TOKENS.health);
+  setText('hpNum', String(Math.ceil(p.hp)));
+  setBar('hungerBar', display.hunger, p.hunger < 25 ? '#ff7a2a' : TOKENS.hunger);
+  setText('hungerNum', String(Math.ceil(p.hunger)));
+  setBar('warmthBar', display.warmth, p.warmth < 30 ? '#68b8ff' : TOKENS.warmth);
+  setText('warmthNum', String(Math.ceil(p.warmth)));
+  setText('scoreNum', String(Math.round(display.score)));
+
+  // Low-need warning flash class
+  setClass(document.getElementById('need-hp'), 'warn', p.hp > 0 && p.hp < 32);
+  setClass(document.getElementById('need-hunger'), 'warn', p.hunger < 28);
+  setClass(document.getElementById('need-warmth'), 'warn', p.warmth < 30);
+
+  // Fire Fuel HUD indicator
+  const fuelBox = document.getElementById('need-fuel');
+  if (fuelBox) {
+    const fuelColor = fuelVal <= 0 ? '#6a6672' : fuelVal < 28 ? '#ff4e42' : '#ff9e2c';
+    setBar('fuelBar', fuelVal >= 0 ? display.fuel : 0, fuelColor);
+    setText('fuelNum', fuelVal < 0 ? '--' : `${fuelVal}%`);
+    setClass(fuelBox, 'warn', fuelVal >= 0 && fuelVal < 28);
+  }
+
+  // Weapon & Parry Combo badges
   const badges = [];
   if (p.axe2) badges.push('AXE II');
   if (p.spears > 0) badges.push(`SPEAR ×${p.spears}`);
   if (p.torchLeft > 0) badges.push(`TORCH ${Math.ceil(p.torchLeft)}s`);
+  if (world.parryCombo > 1) badges.push(`PARRY ×${world.parryCombo}`);
   setText('weaponBadge', badges.join(' · '));
 
-  // 7-slot inventory counts + gain bump animation.
+  // Daily Objective Pill (shown during playing so title screen stays unobstructed)
+  const goalEl = document.getElementById('goalPill');
+  if (goalEl) {
+    const showGoal = Boolean(world.goal && world.state === 'playing');
+    goalEl.style.display = showGoal ? 'flex' : 'none';
+    if (showGoal) {
+      const g = world.goal;
+      setClass(goalEl, 'done', g.done);
+      setText('goalText', g.done ? `GOAL COMPLETE · ${g.rewardText}` : `GOAL: ${g.label} (${g.progress}/${g.target})`);
+    }
+  }
+
+  // 7-slot inventory counts + easeOutBack pop-in bounce on gain!
   for (const it of ITEMS) {
     setText(`inv-${it.key}`, String(world.inv[it.key]));
     const slot = slotElCache[it.key];
     if (slot) {
       const bump = world.uiFx.slotBump[it.key] || 0;
-      const on = bump > 0.05;
+      const on = bump > 0.04;
       slot.classList.toggle('bump', on);
       if (on) {
-        const sc = (1 + bump * 0.16).toFixed(3);
-        const ty = (-Math.round(bump * 6));
+        const k = easeOutBack(1 - bump);
+        const sc = (1 + bump * 0.16 * (0.7 + 0.3 * k)).toFixed(3);
+        const ty = -Math.round(bump * 7);
         slot.style.transform = `translateY(${ty}px) scale(${sc})`;
       } else if (slot.style.transform) {
         slot.style.transform = '';
@@ -208,28 +278,46 @@ export function updateHud(world, cam) {
     }
   }
 
-  // Craft bar affordability + craft pulse.
+  // Dynamic Stone Wall upgrade label when standing next to a Wood Wall!
+  const upgWall = nearestUpgradeableWall(world, p.x);
+  const canUpgradeWall = Boolean(upgWall && world.inv.stone >= 3);
+  setText('wallBtnName', canUpgradeWall ? 'STONE II' : 'WALL');
+  setText('wallBtnCost', canUpgradeWall ? '3S UPG' : '4W/3S');
+  const wallIco = document.getElementById('craft-ico-wall');
+  const wantWallIco = canUpgradeWall ? 'wallStone' : 'wall';
+  if (wallIco && hudCache._wallIco !== wantWallIco && iconUrls[wantWallIco]) {
+    hudCache._wallIco = wantWallIco;
+    wallIco.src = iconUrls[wantWallIco];
+  }
+
+  const { fire: stokeTarget, dist: stokeDist } = nearestFire(world, p.x, false);
+  const canStoke = Boolean(stokeTarget && stokeDist < 220 && world.inv.wood >= 2);
+  const { fire: cookFire, dist: cookDist } = nearestFire(world, p.x, true);
+  const canRoast = Boolean(cookFire && cookDist < 140 && world.inv.meat > 0);
+
   const afford = {
     fire: world.inv.wood >= 5 && world.inv.stone >= 3,
-    wall: world.inv.wood >= 4,
+    wall: canUpgradeWall || world.inv.wood >= 4,
     trap: world.inv.wood >= 3 && world.inv.stone >= 2,
     torch: world.inv.wood >= 1,
+    stoke: canStoke,
     axe2: !p.axe2 && world.inv.wood >= 6 && world.inv.stone >= 4,
     shelter: world.inv.wood >= 8 && world.inv.stone >= 4,
     bandage: world.inv.berries >= 2,
     spear: world.inv.wood >= 4 && world.inv.stone >= 2,
     herb: world.inv.herb > 0,
-    roast: world.inv.meat > 0,
+    roast: canRoast,
     cook: world.inv.mushroom > 0,
   };
   for (const [act, ok] of Object.entries(afford)) {
     const el = craftElCache[act];
     setClass(el, 'dim', !ok);
+    setClass(el, 'ready', ok);
     const pulse = world.uiFx.craftPulse[act] || 0;
     if (el) el.classList.toggle('pulse', pulse > 0.08);
   }
 
-  // Day / wave forecast banner.
+  // Animated Day / Wave forecast banner
   const banner = document.getElementById('banner');
   if (banner) {
     banner.classList.toggle('show', world.banner.t > 0 && world.state === 'playing');
@@ -239,7 +327,7 @@ export function updateHud(world, cam) {
     }
   }
 
-  // Radar minimap + threat count label.
+  // Radar minimap + threat count label
   drawRadar(world, cam);
   const threats = world.wolves.filter((w) => w.active).length + (world.bear.active ? 1 : 0);
   const rLabel = threats > 0

@@ -25,6 +25,10 @@ export function transition(world, next) {
   world.prevState = from;
   world.state = next;
   world.stateChangedAt = world.time;
+  // Trigger subtle iris/curtain wipe on major screen transitions (title ↔ playing ↔ over).
+  if ((from === 'title' && next === 'playing') || next === 'over' || next === 'title') {
+    world.transitionT = 1.0;
+  }
   if (next === 'playing' && from === 'title') world.started = true;
   if (next === 'over') world.overAt = world.time;
 }

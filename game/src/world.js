@@ -1,12 +1,18 @@
-// World simulation: needs, gathering, crafting, combat with hit-stop & knockback, wolf/bear AI, waves, weather, dawn.
-// Deterministic: mulberry32(seed); nodes on a jittered grid; pooled particles, floaters, pickups and projectiles.
-import { CONFIG, COSTS } from './config.js';
+// World simulation: needs, campfire fuel & stoking, gathering, crafting + Tier-2 stone walls,
+// combat with hit-stop/knockback/parry slow-mo & combos, daily goals, wolf/bear AI, waves, weather & dawn.
+import { CONFIG, COSTS, DAY_GOALS } from './config.js';
 import { phaseFor } from './state.js';
 import { mulberry32 } from './rng.js';
+import { addTrauma } from './camera.js';
+import { createWorldDetails } from './environment.js';
 import {
   createEffectsPools,
   spawnParticles,
+  spawnShockRing,
+  spawnFootDust,
+  spawnGatherChips,
   spawnHitBurst,
+  spawnParryBurst,
   spawnCraftBurst,
   spawnFloater,
   spawnPickupPopup,
@@ -20,10 +26,13 @@ export function wolfWavePlan(day) {
   return { wolves: 2 + day, bears: day >= 3 ? 1 : 0 };
 }
 
-export function effectiveFireRadius(world) {
+export function effectiveFireRadius(world, fire = null) {
   const raining = world.weather === 'rain';
-  if (!raining) return CONFIG.fireRadius;
-  return world.player.sheltered ? CONFIG.fireRadius : 140;
+  const base = !raining ? CONFIG.fireRadius : world.player.sheltered ? CONFIG.fireRadius : 148;
+  if (!fire) return base;
+  const fuel = fire.fuel ?? CONFIG.fireMaxFuel;
+  if (fuel <= 0) return 0;
+  return base * Math.max(0.45, Math.min(1, 0.38 + (fuel / CONFIG.fireMaxFuel) * 0.68));
 }
 
 function makePool(n, factory) {
@@ -32,10 +41,28 @@ function makePool(n, factory) {
   return arr;
 }
 
+function goalForDay(day) {
+  const tpl = DAY_GOALS[Math.min(day - 1, DAY_GOALS.length - 1)];
+  return { ...tpl, progress: 0, done: false };
+}
+
+function advanceGoal(world, goalId, amount, audio) {
+  const g = world.goal;
+  if (!g || g.done || g.id !== goalId) return;
+  g.progress = Math.min(g.target, g.progress + amount);
+  if (g.progress >= g.target) {
+    g.done = true;
+    world.score += g.rewardScore;
+    if (audio) audio.goal();
+    spawnShockRing(world, world.player.x, CONFIG.groundY - 30, 8, 74, '#ffd845', 0.42, 3);
+    spawnCraftBurst(world, world.player.x, CONFIG.groundY, null);
+    spawnFloater(world, world.player.x, CONFIG.groundY - 96, `GOAL DONE! ${g.rewardText}`, '#ffd845', 26);
+  }
+}
+
 export function createWorld(seed = 1) {
   const rng = mulberry32(seed);
   const nodes = [];
-  // Jittered grid: 24 slots across 2240px, deterministic variety (trees, rocks, berries, mushrooms, herbs).
   const kinds = ['oak', 'pine', 'rock', 'bush', 'mushroom', 'herb'];
   const weights = [0.28, 0.24, 0.16, 0.12, 0.11, 0.09];
   for (let i = 0; i < 24; i++) {
@@ -50,7 +77,7 @@ export function createWorld(seed = 1) {
       kind, x, y: 0,
       hp: kind === 'rock' ? 3 : 2,
       maxHp: kind === 'rock' ? 3 : 2,
-      variant: i % 3,
+      variant: i % 4,
       shakeT: 0,
     });
   }
@@ -59,9 +86,10 @@ export function createWorld(seed = 1) {
     seed, rng, time: 0, day: 1, dayTime: 0, phase: 'day',
     weather: 'clear', state: 'title', prevState: 'title',
     started: false, overAt: 0, stateChangedAt: 0,
-    hitStop: 0, lightningT: 0, lightningCd: 5.5,
+    hitStop: 0, slowMoT: 0, trauma: 0, transitionT: 0, fogBoost: 0,
+    lightningT: 0, lightningCd: 5.5,
     player: {
-      x: 1200, y: 0, vx: 0, facing: 1, moving: false, walkPhase: 0,
+      x: 1200, y: 0, vx: 0, facing: 1, moving: false, walkPhase: 0, dustAccum: 0,
       hp: 100, hunger: 100, warmth: 100,
       axe2: false, spears: 0, spearCd: 0, torchLeft: 0,
       swingT: 0, swingCd: 0, hurtT: 0, flashT: 0, sheltered: false,
@@ -69,6 +97,7 @@ export function createWorld(seed = 1) {
     },
     inv: { wood: 0, stone: 0, berries: 0, meat: 0, torch: 0, mushroom: 0, herb: 0 },
     nodes,
+    details: createWorldDetails(seed),
     fires: [], walls: [], traps: [], shelters: [],
     wolves: makePool(CONFIG.maxWolves, () => ({
       active: false, kind: 'timber', x: 0, y: 0, vx: 0, hp: 2, maxHp: 2,
@@ -80,17 +109,19 @@ export function createWorld(seed = 1) {
     },
     projectiles: makePool(6, () => ({ active: false, x: 0, y: 0, vx: 0, dmg: 2, life: 0 })),
     ...fx,
-    leaves: makePool(44, () => ({ x: 0, y: 0, vy: 0, sway: 0, seed: 0, color: '#e8a83e' })),
-    fireflies: makePool(30, () => ({ x: 0, y: 0, phase: 0 })),
-    raindrops: makePool(140, () => ({ x: 0, y: 0, speed: 0 })),
-    score: 0, gathered: 0, repelled: 0, bearsRepelled: 0,
+    leaves: makePool(48, () => ({ x: 0, y: 0, vy: 0, sway: 0, seed: 0, color: '#e8a83e' })),
+    fireflies: makePool(34, () => ({ x: 0, y: 0, phase: 0 })),
+    raindrops: makePool(160, () => ({ x: 0, y: 0, speed: 0 })),
+    score: 0, gathered: 0, repelled: 0, bearsRepelled: 0, parries: 0, crafted: 0,
+    parryCombo: 0, parryComboT: 0,
+    goal: goalForDay(1),
     wave: { index: 0, total: 0, spawned: 0, timer: 0, bearsSpawned: 0 },
-    shake: 0, cause: '',
+    cause: '',
     banner: { title: '', sub: '', t: 0 },
     forecast: { weather: 'clear', wolves: 3 },
     muted: false,
   };
-  const leafCols = ['#ffb84a', '#e2742a', '#d85028', '#f2c14e'];
+  const leafCols = ['#ffc44d', '#e67628', '#d84a24', '#f6c850'];
   for (let i = 0; i < world.leaves.length; i++) {
     const l = world.leaves[i];
     l.x = rng() * 2400;
@@ -121,28 +152,42 @@ export function startDay(world, first = false) {
     wolves: plan.wolves,
   };
   world.weather = world.forecast.weather;
+  world.goal = goalForDay(world.day);
   const dawn = world.weather === 'rain' ? 'Rainy Dawn' : 'Clear Dawn';
   world.banner = {
-    title: `Day ${world.day} — ${dawn}`,
+    title: `DAY ${world.day} — ${dawn.toUpperCase()}`,
     sub: `Forecast: ${world.weather === 'rain' ? 'Rain' : 'Clear skies'} · ${plan.wolves} wolves tonight${plan.bears ? ' + BEAR' : ''}`,
-    t: 4,
+    t: 4.2,
   };
   for (const n of world.nodes) n.hp = n.maxHp;
   if (!first) {
     world.score += CONFIG.dawnBonus;
-    spawnFloater(world, world.player.x, CONFIG.groundY - 82, `+${CONFIG.dawnBonus} DAWN BONUS`, '#ffc94a', 26);
+    spawnShockRing(world, world.player.x, CONFIG.groundY - 24, 10, 80, '#ffd845', 0.45, 3);
+    spawnFloater(world, world.player.x, CONFIG.groundY - 84, `+${CONFIG.dawnBonus} DAWN BONUS`, '#ffc94a', 26);
     spawnCraftBurst(world, world.player.x, CONFIG.groundY, null);
   }
 }
 
-function nearestFire(world, x) {
+export function nearestFire(world, x, requireLit = false) {
   let best = null;
   let bd = 1e9;
   for (const f of world.fires) {
+    if (requireLit && (f.fuel ?? CONFIG.fireMaxFuel) <= 0) continue;
     const d = Math.abs(f.x - x);
     if (d < bd) { bd = d; best = f; }
   }
   return { fire: best, dist: bd };
+}
+
+export function nearestUpgradeableWall(world, x) {
+  let best = null;
+  let bd = 100;
+  for (const w of world.walls) {
+    if ((w.tier || 1) >= 2 || w.hp <= 0) continue;
+    const d = Math.abs(w.x - x);
+    if (d < bd) { bd = d; best = w; }
+  }
+  return best;
 }
 
 function hasItems(inv, cost) {
@@ -155,7 +200,7 @@ function payItems(inv, cost) {
 function spawnWolf(world, kind) {
   const w = world.wolves.find((o) => !o.active);
   if (!w) return;
-  const fromLeft = Math.random() < 0.5;
+  const fromLeft = world.rng() < 0.5;
   w.active = true;
   w.kind = kind;
   w.x = fromLeft ? -40 : CONFIG.worldWidth + 40;
@@ -173,7 +218,7 @@ function spawnWolf(world, kind) {
 function spawnBear(world) {
   const b = world.bear;
   if (b.active) return;
-  const fromLeft = Math.random() < 0.5;
+  const fromLeft = world.rng() < 0.5;
   b.active = true;
   b.x = fromLeft ? -60 : CONFIG.worldWidth + 60;
   b.vx = 0;
@@ -192,8 +237,10 @@ function hurtPlayer(world, dmg, cause, fromDir, audio) {
   p.hurtT = 0.65;
   p.flashT = 0.16;
   p.vx = fromDir * CONFIG.knockback * 0.85;
-  world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames);
-  world.shake = Math.max(world.shake, 11);
+  world.parryCombo = 0;
+  world.parryComboT = 0;
+  world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames + 1);
+  addTrauma(world, 0.55);
   world.cause = cause;
   if (audio) audio.hurt();
   spawnHitBurst(world, p.x, CONFIG.groundY - 30, fromDir, '#ff5a4e');
@@ -201,6 +248,8 @@ function hurtPlayer(world, dmg, cause, fromDir, audio) {
   if (p.hp <= 0) {
     world.state = 'over';
     world.overAt = world.time;
+    world.transitionT = 0.7;
+    if (audio) audio.gameOver();
   }
 }
 
@@ -209,7 +258,7 @@ function damageWolf(world, w, dmg, knockDir, audio, label = null) {
   w.flashT = 0.18;
   w.vx = knockDir * CONFIG.knockback;
   world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames);
-  world.shake = Math.max(world.shake, 6);
+  addTrauma(world, 0.28);
   if (audio) audio.hit();
   spawnHitBurst(world, w.x, CONFIG.groundY - 22, knockDir, '#fff8dc');
   spawnFloater(world, w.x, CONFIG.groundY - 56, label || `-${dmg}`, label ? '#ffc94a' : '#ff6b57', 26);
@@ -218,9 +267,12 @@ function damageWolf(world, w, dmg, knockDir, audio, label = null) {
     world.repelled++;
     world.score += 20;
     world.inv.meat += 1;
+    world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames + 2);
+    addTrauma(world, 0.32);
     spawnPickupPopup(world, w.x, CONFIG.groundY - 38, 'meat', 1, 'MEAT');
     spawnFloater(world, w.x, CONFIG.groundY - 78, '+20 REPELLED', '#8fe05a', 22);
-    spawnParticles(world, w.x, CONFIG.groundY - 22, '#ffc94a', 14, 130, 3);
+    spawnParticles(world, w.x, CONFIG.groundY - 22, '#ffc94a', 16, 135, 3, 220, 'add');
+    advanceGoal(world, 'repel_night', 1, audio);
   }
 }
 
@@ -230,7 +282,7 @@ function damageBear(world, dmg, knockDir, audio, label = null) {
   b.flashT = 0.18;
   b.vx = knockDir * CONFIG.knockback * 0.55;
   world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames + 1);
-  world.shake = Math.max(world.shake, 8);
+  addTrauma(world, 0.38);
   if (audio) audio.hit();
   spawnHitBurst(world, b.x, CONFIG.groundY - 32, knockDir, '#ffd23e');
   spawnFloater(world, b.x, CONFIG.groundY - 74, label || `-${dmg}`, label ? '#ffc94a' : '#ff6b57', 28);
@@ -240,16 +292,32 @@ function damageBear(world, dmg, knockDir, audio, label = null) {
     world.repelled++;
     world.score += 60;
     world.inv.meat += 3;
+    world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames + 3);
+    addTrauma(world, 0.65);
+    spawnShockRing(world, b.x, CONFIG.groundY - 30, 12, 86, '#ffd845', 0.45, 4);
     spawnPickupPopup(world, b.x, CONFIG.groundY - 46, 'meat', 3, 'MEAT');
     spawnFloater(world, b.x, CONFIG.groundY - 88, '+60 BEAR REPELLED!', '#ffc94a', 26);
-    spawnParticles(world, b.x, CONFIG.groundY - 30, '#ffc94a', 24, 160, 4);
+    spawnParticles(world, b.x, CONFIG.groundY - 30, '#ffc94a', 26, 165, 4, 210, 'add');
+    advanceGoal(world, 'repel_night', 2, audio);
+  }
+}
+
+function updateFires(world, dt) {
+  const raining = world.weather === 'rain';
+  for (const f of world.fires) {
+    if (f.fuel === undefined) f.fuel = CONFIG.fireMaxFuel;
+    if (f.maxFuel === undefined) f.maxFuel = CONFIG.fireMaxFuel;
+    if (f.fuel <= 0) continue;
+    const shelteredFire = world.shelters.some((s) => Math.abs(s.x - f.x) < 95);
+    const rate = raining && !shelteredFire ? CONFIG.fireBurnRain : CONFIG.fireBurnClear;
+    f.fuel = Math.max(0, f.fuel - rate * dt);
   }
 }
 
 function updateWolves(world, dt, audio) {
   const p = world.player;
-  const fireR = effectiveFireRadius(world);
-  const { fire } = nearestFire(world, p.x);
+  const { fire } = nearestFire(world, p.x, true);
+  const fireR = fire ? effectiveFireRadius(world, fire) : 0;
   for (const w of world.wolves) {
     if (!w.active) continue;
     w.t += dt;
@@ -263,8 +331,8 @@ function updateWolves(world, dt, audio) {
     const dir = dx === 0 ? 1 : Math.sign(dx);
     w.facing = w.state === 'flee' ? -dir : dir;
     const speed = w.kind === 'prowler' ? CONFIG.prowlerSpeed : w.kind === 'alpha' ? CONFIG.alphaSpeed : CONFIG.wolfSpeed;
-    const inFire = fire && Math.abs(w.x - fire.x) < fireR;
-    // Campfire keeps timber & prowler wolves out; only the Alpha dares enter firelight.
+    const inFire = fire && fireR > 0 && Math.abs(w.x - fire.x) < fireR;
+    // Lit campfire keeps timber & prowler wolves out; only the Alpha dares enter firelight.
     const blocked = inFire && w.kind !== 'alpha' && w.state !== 'flee';
     if (w.state === 'flee') {
       w.x -= dir * 260 * dt;
@@ -281,7 +349,7 @@ function updateWolves(world, dt, audio) {
         w.x += dir * speed * 0.35 * dt;
         w.walkPhase += dt * 6;
       }
-      if (w.t > 2.0 + Math.random() * 0.8) {
+      if (w.t > 2.0 + world.rng() * 0.8) {
         w.state = 'telegraph';
         w.t = 0;
         if (audio) audio.howl();
@@ -297,7 +365,7 @@ function updateWolves(world, dt, audio) {
     } else if (w.state === 'recover') {
       if (w.t > 1) { w.state = 'approach'; w.t = 0; }
     }
-    // Walls: wolves stop and chew (3 bites destroys a wall).
+    // Walls: wolves stop and chew (3 bites Wood Wall, 7 bites Stone Wall).
     for (const wall of world.walls) {
       if (wall.hp > 0 && Math.abs(w.x - wall.x) < 42 && w.state !== 'flee') {
         w.x = wall.x + (w.x < wall.x ? -42 : 42);
@@ -305,20 +373,19 @@ function updateWolves(world, dt, audio) {
         if (w.chewT > 1.2) {
           w.chewT = 0;
           wall.hp -= 1;
-          world.shake = Math.max(world.shake, 4);
+          addTrauma(world, 0.22);
           if (audio) audio.hit();
-          spawnParticles(world, wall.x, CONFIG.groundY - 22, '#a8723e', 8, 90, 3);
+          const chipCol = (wall.tier || 1) >= 2 ? '#b8bec8' : '#a8723e';
+          spawnParticles(world, wall.x, CONFIG.groundY - 22, chipCol, 9, 95, 3);
         }
       }
     }
-    // Spike traps (-2 damage).
     for (const trap of world.traps) {
       if (trap.armed && Math.abs(w.x - trap.x) < 30) {
         trap.armed = false;
         damageWolf(world, w, 2, -dir, audio, '-2 TRAP');
       }
     }
-    // Held torch pushes non-fleeing wolves 50px off.
     if (p.torchLeft > 0 && adx < 54 && w.state !== 'flee') {
       w.x -= dir * 130 * dt;
     }
@@ -358,7 +425,7 @@ function updateBear(world, dt, audio) {
   } else if (b.state === 'recover') {
     if (b.t > 1.2) { b.state = 'approach'; b.t = 0; }
   }
-  // Bear smashes walls in 2 heavy blows.
+  // Bear smashes Wood Walls in 2 blows, Stone Walls in 4 heavy blows!
   for (const wall of world.walls) {
     if (wall.hp > 0 && Math.abs(b.x - wall.x) < 48) {
       b.x = wall.x + (b.x < wall.x ? -48 : 48);
@@ -366,9 +433,10 @@ function updateBear(world, dt, audio) {
       if (b.smashT > 1.5) {
         b.smashT = 0;
         wall.hp -= 2;
-        world.shake = Math.max(world.shake, 9);
+        addTrauma(world, 0.45);
         if (audio) audio.hit();
-        spawnParticles(world, wall.x, CONFIG.groundY - 26, '#a8723e', 14, 120, 3);
+        const chipCol = (wall.tier || 1) >= 2 ? '#b8bec8' : '#a8723e';
+        spawnParticles(world, wall.x, CONFIG.groundY - 26, chipCol, 14, 125, 3);
       }
     }
   }
@@ -392,13 +460,13 @@ function updateProjectiles(world, dt, audio) {
     const dir = Math.sign(pr.vx) || 1;
     for (const w of world.wolves) {
       if (!w.active) continue;
-      if (Math.abs(w.x - pr.x) < 26) {
+      if (Math.abs(w.x - pr.x) < 28) {
         pr.active = false;
         damageWolf(world, w, pr.dmg, dir, audio);
         break;
       }
     }
-    if (pr.active && world.bear.active && Math.abs(world.bear.x - pr.x) < 36) {
+    if (pr.active && world.bear.active && Math.abs(world.bear.x - pr.x) < 38) {
       pr.active = false;
       damageBear(world, pr.dmg, dir, audio);
     }
@@ -428,6 +496,7 @@ function tryGather(world, dt, input, audio) {
       best.hp -= 1;
       best.shakeT = 0.22;
       p.swingT = 0.22;
+      addTrauma(world, best.kind === 'rock' ? 0.18 : 0.14);
       const yields = {
         oak: ['wood', 2, 'WOOD', '#c08a50'],
         pine: ['wood', 2, 'WOOD', '#a8723e'],
@@ -441,8 +510,13 @@ function tryGather(world, dt, input, audio) {
       world.gathered += amt;
       world.score += 5;
       spawnPickupPopup(world, best.x, CONFIG.groundY - 46, key, amt, label);
-      spawnParticles(world, best.x, CONFIG.groundY - 26, chipCol, 14, 115, 3);
-      if (audio) { audio.chop(); audio.pickup(); }
+      spawnGatherChips(world, best.x, CONFIG.groundY - 26, best.kind, chipCol);
+      if (audio) {
+        if (best.kind === 'rock') audio.mine();
+        else if (isTree) audio.chop();
+        else audio.forage();
+        audio.pickup();
+      }
     }
   } else {
     p.gatherNode = null;
@@ -454,14 +528,62 @@ function tryGather(world, dt, input, audio) {
 function tryCraft(world, input, audio) {
   const p = world.player;
   const inv = world.inv;
-  const { fire, dist } = nearestFire(world, p.x);
-  const nearFire = fire && dist < 140;
+  const { fire: litFire, dist: litDist } = nearestFire(world, p.x, true);
+  const nearLitFire = litFire && litDist < 140;
+  const { fire: anyFire, dist: anyFireDist } = nearestFire(world, p.x, false);
   const place = (dx) => Math.max(60, Math.min(CONFIG.worldWidth - 60, p.x + dx));
   let craftedSpearThisFrame = false;
 
+  // G: Stoke or Relight nearest campfire (+45% Fuel for 2 Wood)
+  if (input.wasPressed('stoke')) {
+    if (anyFire && anyFireDist < 220 && hasItems(inv, COSTS.stoke)) {
+      payItems(inv, COSTS.stoke);
+      anyFire.fuel = Math.min(CONFIG.fireMaxFuel, (anyFire.fuel || 0) + CONFIG.stokeFuel);
+      world.crafted++;
+      world.score += 10;
+      if (audio) audio.stoke();
+      spawnShockRing(world, anyFire.x, CONFIG.groundY - 16, 6, 52, '#ff9a1a', 0.34, 3);
+      spawnParticles(world, anyFire.x, CONFIG.groundY - 18, '#ffd845', 16, 120, 3, -25, 'add');
+      world.uiFx.craftPulse.stoke = 1.0;
+      spawnFloater(world, anyFire.x, CONFIG.groundY - 62, `+${CONFIG.stokeFuel}% FIRE FUEL`, '#ffd845', 23);
+      advanceGoal(world, 'fortify', 1, audio);
+    } else if (anyFire && anyFireDist >= 220) {
+      spawnFloater(world, p.x, CONFIG.groundY - 76, 'MOVE NEAR FIRE TO STOKE', '#ff9a42', 19);
+    }
+  }
+
+  // Q: Upgrade nearby Wood Wall → Tier-2 Stone Wall (3 Stone, 7 HP) OR build new Wood Wall (4 Wood, 3 HP)
+  if (input.wasPressed('wall')) {
+    const upg = nearestUpgradeableWall(world, p.x);
+    if (upg && hasItems(inv, COSTS.wallStone)) {
+      payItems(inv, COSTS.wallStone);
+      upg.tier = 2;
+      upg.maxHp = CONFIG.wallStoneHp;
+      upg.hp = CONFIG.wallStoneHp;
+      world.crafted++;
+      world.score += 20;
+      if (audio) audio.craft();
+      spawnCraftBurst(world, upg.x, CONFIG.groundY, 'wall');
+      spawnFloater(world, upg.x, CONFIG.groundY - 68, 'STONE WALL TIER II!', '#d0d4de', 24);
+      advanceGoal(world, 'fortify', 1, audio);
+    } else if (hasItems(inv, COSTS.wall)) {
+      payItems(inv, COSTS.wall);
+      world.walls.push({ x: place(p.facing * 72), hp: CONFIG.wallWoodHp, maxHp: CONFIG.wallWoodHp, tier: 1 });
+      world.crafted++;
+      if (audio) audio.build();
+      spawnCraftBurst(world, p.x, CONFIG.groundY, 'wall');
+      spawnFloater(world, p.x, CONFIG.groundY - 78, 'WOOD WALL BUILT', '#8fe05a', 23);
+    }
+  }
+
   const acts = [
-    ['fire', 'CAMPFIRE', () => hasItems(inv, COSTS.fire) && (payItems(inv, COSTS.fire), world.fires.push({ x: place(p.facing * 52) }), true)],
-    ['wall', 'WALL', () => hasItems(inv, COSTS.wall) && (payItems(inv, COSTS.wall), world.walls.push({ x: place(p.facing * 72), hp: 3 }), true)],
+    ['fire', 'CAMPFIRE LIT!', () => {
+      if (!hasItems(inv, COSTS.fire)) return false;
+      payItems(inv, COSTS.fire);
+      world.fires.push({ x: place(p.facing * 52), fuel: CONFIG.fireMaxFuel, maxFuel: CONFIG.fireMaxFuel });
+      advanceGoal(world, 'build_fire', 1, audio);
+      return true;
+    }],
     ['trap', 'SPIKE TRAP', () => hasItems(inv, COSTS.trap) && (payItems(inv, COSTS.trap), world.traps.push({ x: place(p.facing * 62), armed: true }), true)],
     ['torch', 'TORCH LIT', () => hasItems(inv, COSTS.torch) && (payItems(inv, COSTS.torch), inv.torch += 1, p.torchLeft = CONFIG.torchSeconds, true)],
     ['axe2', 'AXE II FORGED!', () => !p.axe2 && hasItems(inv, COSTS.axe2) && (payItems(inv, COSTS.axe2), p.axe2 = true, true)],
@@ -473,24 +595,26 @@ function tryCraft(world, input, audio) {
   for (const [key, msg, fn] of acts) {
     if (input.wasPressed(key)) {
       if (fn()) {
-        if (audio) (key === 'axe2' || key === 'spear' ? audio.craft() : audio.build());
+        world.crafted++;
+        if (audio) (key === 'axe2' || key === 'spear' ? audio.craft() : key === 'herb' || key === 'bandage' ? audio.eat() : audio.build());
         spawnCraftBurst(world, p.x, CONFIG.groundY, key);
         spawnFloater(world, p.x, CONFIG.groundY - 78, msg, '#8fe05a', 23);
       }
     }
   }
-  if (input.wasPressed('roast') && inv.meat > 0 && nearFire) {
+  if (input.wasPressed('roast') && inv.meat > 0 && nearLitFire) {
     inv.meat -= 1;
     p.hunger = Math.min(100, p.hunger + 50);
+    world.crafted++;
     if (audio) audio.cook();
     spawnCraftBurst(world, p.x, CONFIG.groundY, 'roast');
     spawnFloater(world, p.x, CONFIG.groundY - 78, '+50 HUNGER · ROASTED', '#ffd23e', 23);
   }
-  // K: cook mushroom near fire (+25 hunger) OR eat raw away from fire (+10 hunger, -5 HP).
   if (input.wasPressed('cook') && inv.mushroom > 0) {
     inv.mushroom -= 1;
-    if (nearFire) {
+    if (nearLitFire) {
       p.hunger = Math.min(100, p.hunger + 25);
+      world.crafted++;
       if (audio) audio.cook();
       spawnCraftBurst(world, p.x, CONFIG.groundY, 'cook');
       spawnFloater(world, p.x, CONFIG.groundY - 78, '+25 HUNGER · COOKED', '#ffd23e', 23);
@@ -521,12 +645,11 @@ function tryCombat(world, input, audio, craftedSpearThisFrame) {
   p.swingCd = Math.max(0, p.swingCd - 1 / 60);
   p.spearCd = Math.max(0, p.spearCd - 1 / 60);
 
-  // V thrusts spear if player has spears and didn't just craft one this frame.
   if (!craftedSpearThisFrame && input.wasPressed('spear') && p.spears > 0 && p.spearCd <= 0) {
     p.spears -= 1;
     p.spearCd = 0.7;
     p.swingT = 0.28;
-    if (audio) audio.swing();
+    if (audio) audio.spearThrow();
     spawnSwingArc(world, p.x, CONFIG.groundY - 34, p.facing, true, false);
     launchSpearProjectile(world, p);
     return;
@@ -546,18 +669,26 @@ function tryCombat(world, input, audio, craftedSpearThisFrame) {
     if (!w.active) continue;
     if (Math.abs(w.x - hx) < range * 0.6 + 32) {
       if (w.state === 'telegraph') {
+        // Rewarding Parry: slow-mo burst + combo multiplier + expanding gold rings + meat + score!
         w.state = 'flee';
         w.t = 0;
-        w.vx = p.facing * CONFIG.knockback * 1.4;
-        w.flashT = 0.22;
+        w.vx = p.facing * CONFIG.knockback * 1.45;
+        w.flashT = 0.24;
+        world.parries++;
+        world.parryCombo = Math.min(5, (world.parryCombo || 0) + 1);
+        world.parryComboT = CONFIG.parryComboWindow;
+        const pts = 25 * world.parryCombo;
         world.hitStop = Math.max(world.hitStop, CONFIG.hitStopFrames + 2);
-        world.shake = Math.max(world.shake, 9);
+        world.slowMoT = CONFIG.parrySlowMoDur;
+        addTrauma(world, 0.48);
         world.inv.meat += 1;
-        world.score += 25;
-        spawnHitBurst(world, w.x, CONFIG.groundY - 26, p.facing, '#ffc94a');
+        world.score += pts;
+        spawnParryBurst(world, w.x, CONFIG.groundY - 26, p.facing);
         spawnPickupPopup(world, w.x, CONFIG.groundY - 38, 'meat', 1, 'MEAT');
-        spawnFloater(world, w.x, CONFIG.groundY - 76, '+25 PARRY!', '#ffc94a', 28);
+        const txt = world.parryCombo > 1 ? `PARRY ×${world.parryCombo}! +${pts}` : `+${pts} PARRY!`;
+        spawnFloater(world, w.x, CONFIG.groundY - 78, txt, '#ffd845', 29);
         if (audio) audio.parry();
+        advanceGoal(world, 'repel_night', 1, audio);
       } else {
         damageWolf(world, w, dmg, p.facing, audio);
       }
@@ -569,20 +700,32 @@ function tryCombat(world, input, audio, craftedSpearThisFrame) {
   }
 }
 
-export function updateWorld(world, input, audio, dt) {
+export function updateWorld(world, input, audio, realDt) {
   const p = world.player;
-  world.time += dt;
-  world.banner.t = Math.max(0, world.banner.t - dt);
-  world.shake = Math.max(0, world.shake - dt * 28);
-  world.lightningT = Math.max(0, world.lightningT - dt);
+  world.trauma = Math.max(0, (world.trauma || 0) - CONFIG.traumaDecay * realDt);
+  world.banner.t = Math.max(0, world.banner.t - realDt);
+  world.lightningT = Math.max(0, world.lightningT - realDt);
 
-  // Hit-stop freeze frames: pause world physics briefly on heavy impact while keeping flashes alive.
+  if (world.parryComboT > 0) {
+    world.parryComboT = Math.max(0, world.parryComboT - realDt);
+    if (world.parryComboT <= 0) world.parryCombo = 0;
+  }
+
+  // Hit-stop freeze frames: pause world physics briefly while keeping flashes & sparks alive.
   if (world.hitStop > 0) {
     world.hitStop -= 1;
-    updateEffects(world, dt * 0.25);
+    updateEffects(world, realDt * 0.25);
     return;
   }
 
+  // Parry slow-motion reward (160ms dramatic time dilation)
+  let dt = realDt;
+  if (world.slowMoT > 0) {
+    world.slowMoT = Math.max(0, world.slowMoT - realDt);
+    dt = realDt * 0.28;
+  }
+
+  world.time += dt;
   p.hurtT = Math.max(0, p.hurtT - dt);
   p.flashT = Math.max(0, p.flashT - dt);
   p.swingT = Math.max(0, p.swingT - dt);
@@ -602,13 +745,14 @@ export function updateWorld(world, input, audio, dt) {
   if (world.weather === 'rain' && world.phase === 'night') {
     world.lightningCd -= dt;
     if (world.lightningCd <= 0) {
-      world.lightningT = 0.28;
+      world.lightningT = 0.30;
       world.lightningCd = 5 + world.rng() * 7;
+      addTrauma(world, 0.22);
       if (audio) audio.thunder();
     }
   }
 
-  // Player movement + knockback decay.
+  // Player movement + footstep dust puffs + knockback decay.
   let mx = 0;
   if (input.isHeld('left')) mx -= 1;
   if (input.isHeld('right')) mx += 1;
@@ -617,18 +761,26 @@ export function updateWorld(world, input, audio, dt) {
     p.facing = mx;
     p.x = Math.max(40, Math.min(CONFIG.worldWidth - 40, p.x + mx * CONFIG.playerSpeed * dt));
     p.walkPhase += dt * 11;
+    p.dustAccum = (p.dustAccum || 0) + dt;
+    if (p.dustAccum >= 0.24) {
+      p.dustAccum = 0;
+      spawnFootDust(world, p.x - mx * 6, mx, 3);
+    }
   }
   if (Math.abs(p.vx) > 2) {
     p.x = Math.max(40, Math.min(CONFIG.worldWidth - 40, p.x + p.vx * dt));
     p.vx *= Math.pow(0.015, dt);
   }
 
+  // Burn down lit campfires.
+  updateFires(world, dt);
+
   // Needs (Health, Hunger, Warmth).
   const night = world.phase === 'night';
   const raining = world.weather === 'rain';
-  const { fire, dist: fireDist } = nearestFire(world, p.x);
-  const fireR = effectiveFireRadius(world);
-  const nearFire = fire && fireDist < fireR;
+  const { fire, dist: fireDist } = nearestFire(world, p.x, true);
+  const fireR = fire ? effectiveFireRadius(world, fire) : 0;
+  const nearFire = Boolean(fire && fireDist < fireR);
   p.sheltered = world.shelters.some((s) => Math.abs(s.x - p.x) < 90);
   p.hunger = Math.max(0, p.hunger - (night ? 1.1 : 0.9) * dt);
   let warmDrain = night ? 1.6 : 0.4;
@@ -641,7 +793,9 @@ export function updateWorld(world, input, audio, dt) {
   if (p.hp <= 0 && world.state !== 'over') {
     world.state = 'over';
     world.overAt = world.time;
+    world.transitionT = 0.7;
     if (!world.cause) world.cause = 'Taken by the night';
+    if (audio) audio.gameOver();
   }
 
   // Night waves: escalating wolf packs + Day 3 Bear.
@@ -658,7 +812,7 @@ export function updateWorld(world, input, audio, dt) {
     if (world.wave.timer <= 0 && world.wave.spawned < plan.wolves) {
       const n = Math.min(3, plan.wolves - world.wave.spawned);
       for (let i = 0; i < n; i++) {
-        const kind = world.day >= 3 && Math.random() < 0.28 ? 'alpha' : world.day >= 2 && Math.random() < 0.4 ? 'prowler' : 'timber';
+        const kind = world.day >= 3 && world.rng() < 0.28 ? 'alpha' : world.day >= 2 && world.rng() < 0.4 ? 'prowler' : 'timber';
         spawnWolf(world, kind);
         world.wave.spawned++;
       }
@@ -687,7 +841,7 @@ export function updateWorld(world, input, audio, dt) {
     if (world.phase === 'night') continue;
     l.y += l.vy * dt;
     l.x += Math.sin(world.time * 1.4 + l.seed) * 18 * dt;
-    if (l.y > CONFIG.groundY) { l.y = -10; l.x = 60 + Math.random() * 2280; }
+    if (l.y > CONFIG.groundY) { l.y = -10; l.x = 60 + world.rng() * 2280; }
   }
   for (const f of world.fireflies) {
     f.phase += dt;
@@ -697,7 +851,7 @@ export function updateWorld(world, input, audio, dt) {
   for (const r of world.raindrops) {
     r.y += r.speed * dt;
     r.x -= 95 * dt;
-    if (r.y > CONFIG.viewH) { r.y = -20; r.x = Math.random() * (CONFIG.viewW + 140); }
+    if (r.y > CONFIG.viewH) { r.y = -20; r.x = world.rng() * (CONFIG.viewW + 140); }
   }
-  if (audio) audio.updateAmbience(dt, raining, nearFire);
+  if (audio) audio.updateAmbience(realDt, raining, nearFire, world.phase, p.hp > 0 && p.hp < 32);
 }
