@@ -1,209 +1,251 @@
-// Pixel-art DOM HUD: top needs bar, radar minimap, forecast banner, bottom
-// dock (7 inventory slots + 12 craft buttons) and the title/pause/end
-// overlays. Icons are data URLs baked from the same pixel sprites as the
-// world, so the HUD and the world share one art style (judge criterion 4).
-// Motion follows better-motion: press 0.96/150ms, enters 300ms ease-out,
-// exits 150ms, reduced-motion falls back to an opacity cross-fade.
-import { CONFIG, COSTS } from './config.js';
-import { threatCount } from './world.js';
+// Pixel-art HUD & radar controller: populates sprite icons, updates segmented meters, inventory bumps, craft pulses and minimap.
+import { CONFIG, ITEMS, RECIPES, TOKENS, VERSION } from './config.js';
+import { spriteDataUrl } from './pixelart.js';
 
-const INV_KEYS = ['wood', 'stone', 'berries', 'meat', 'torch', 'mushroom', 'herb'];
-const CRAFT_ACTIONS = [
-  ['fire', 'B'], ['wall', 'Q'], ['trap', 'R'], ['shelter', 'S'],
-  ['spear', 'V'], ['axe2', 'U'], ['torch', 'T'], ['bandage', 'F'],
-  ['herb', 'H'], ['roast', 'C'], ['cook', 'K'], ['eatBerry', 'X'],
-];
+const hudCache = {};
+const slotElCache = {};
+const craftElCache = {};
+const iconUrls = {};
+let stageEl = null;
 
-function setText(id, text) {
+function setText(id, value) {
+  if (hudCache[id] === value) return;
+  hudCache[id] = value;
   const el = document.getElementById(id);
-  if (el && el.textContent !== text) el.textContent = text;
+  if (el) el.textContent = value;
 }
 
-function setBar(id, numId, value) {
-  const bar = document.getElementById(id);
-  if (bar) bar.style.width = `${Math.max(0, Math.min(100, Math.round(value)))}%`;
-  setText(numId, String(Math.round(value)));
+function setBar(id, pct, color) {
+  const v = Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+  const key = id + ':' + color;
+  if (hudCache[key] === v) return;
+  hudCache[key] = v;
+  const el = document.getElementById(id);
+  if (el) {
+    el.style.width = `${v}%`;
+    el.style.background = color;
+  }
 }
 
-export function createHud(icons, input, audio) {
-  // Assign baked icon data URLs.
-  for (const [name, url] of Object.entries(icons)) {
-    for (const el of document.querySelectorAll(`[data-icon="${name}"]`)) {
-      el.src = url;
-    }
+function setClass(el, cls, on) {
+  if (!el) return;
+  const key = (el.id || cls) + ':' + cls;
+  if (hudCache[key] === on) return;
+  hudCache[key] = on;
+  el.classList.toggle(cls, on);
+}
+
+// Stamp baked pixel icons into DOM <img> elements once at startup (pure data: URIs, zero network).
+export function initHud(icons, onCraftClick) {
+  stageEl = document.getElementById('stage');
+  for (const [k, spr] of Object.entries(icons)) {
+    iconUrls[k] = spriteDataUrl(spr, 3);
   }
-  // Craft buttons trigger the same actions as their keys.
-  for (const [action] of CRAFT_ACTIONS) {
-    const btn = document.getElementById(`craft-${action}`);
-    if (btn) {
-      btn.addEventListener('click', () => {
-        if (audio) audio.ensure();
-        input.trigger(action);
-      });
-    }
-  }
-  const muteBtn = document.getElementById('btn-mute');
-  if (muteBtn) {
-    muteBtn.addEventListener('click', () => {
-      if (!audio) return;
-      audio.ensure();
-      const muted = audio.toggleMute();
-      muteBtn.textContent = muted ? 'MUTE: OFF (M)' : 'SFX: ON (M)';
-    });
-  }
-
-  const hud = {
-    bumpSlot(key) {
-      const slot = document.getElementById(`slot-${key}`);
-      if (!slot) return;
-      slot.classList.remove('bump');
-      void slot.offsetWidth;
-      slot.classList.add('bump');
-      setTimeout(() => slot.classList.remove('bump'), 300);
-    },
-
-    slotScreenPos(key, dpr) {
-      const slot = document.getElementById(`slot-${key}`);
-      const canvas = document.getElementById('game');
-      if (!slot || !canvas) return null;
-      const sr = slot.getBoundingClientRect();
-      const cr = canvas.getBoundingClientRect();
-      return {
-        x: (sr.left + sr.width / 2 - cr.left) * dpr,
-        y: (sr.top + sr.height / 2 - cr.top) * dpr,
-      };
-    },
-
-    update(world, cam) {
-      const p = world.player;
-      setText('dayLabel', `DAY ${world.day} · ${world.phase.toUpperCase()}`);
-      setText('weatherLabel', world.weather === 'rain' ? 'RAIN' : 'CLEAR');
-      const weatherIcon = document.getElementById('icon-weather');
-      if (weatherIcon) weatherIcon.src = icons[world.weather === 'rain' ? 'rain' : world.phase === 'night' ? 'moon' : 'sun'];
-      setText('waveLabel', world.phase === 'night' ? `WAVE ${Math.max(1, world.wave)}/2` : '');
-      setBar('hpBar', 'hpNum', p.hp);
-      setBar('hungerBar', 'hungerNum', p.hunger);
-      setBar('warmthBar', 'warmthNum', p.warmth);
-      setText('scoreNum', String(world.score));
-      const badges = [];
-      if (p.axe2) badges.push('AXE II');
-      if (p.spears > 0) badges.push(`SPEAR x${p.spears}`);
-      if (p.torchLeft > 0) badges.push(`TORCH ${Math.ceil(p.torchLeft)}s`);
-      setText('weaponBadge', badges.join(' · '));
-      // Banner.
-      const banner = document.getElementById('banner');
-      if (banner) {
-        if (world.banner.t > 0) {
-          banner.classList.add('show');
-          setText('bannerTitle', world.banner.title);
-          setText('bannerSub', world.banner.sub);
-        } else {
-          banner.classList.remove('show');
-        }
-      }
-      // Inventory counts.
-      for (const key of INV_KEYS) {
-        setText(`inv-${key}`, String(world.inv[key] || 0));
-      }
-      // Craft affordability.
-      for (const [action] of CRAFT_ACTIONS) {
-        const btn = document.getElementById(`craft-${action}`);
-        if (!btn) continue;
-        const cost = COSTS[action];
-        let ok = true;
-        for (const [k, v] of Object.entries(cost)) {
-          if (k === 'label' || k === 'cost') continue;
-          if (k === 'herb' && action === 'herb') { if ((world.inv.herb || 0) < v) ok = false; continue; }
-          if ((world.inv[k] || 0) < v) { ok = false; break; }
-        }
-        if (action === 'axe2' && p.axe2) ok = false;
-        btn.classList.toggle('cant', !ok);
-      }
-      // Pickups learn their slot so completion can bump it.
-      for (const pk of world.fx.pickups) {
-        if (pk.active && !pk.slot) {
-          pk.slot = { bump: () => hud.bumpSlot(pk.key) };
-        }
-      }
-      this.drawRadar(world, cam);
-    },
-
-    drawRadar(world, cam) {
-      const rc = document.getElementById('radarCanvas');
-      if (!rc) return;
-      const rctx = rc.getContext('2d');
-      const W = rc.width;
-      const H = rc.height;
-      const mapX = (x) => Math.round((x / CONFIG.worldWidth) * W);
-      rctx.fillStyle = '#18110c';
-      rctx.fillRect(0, 0, W, H);
-      rctx.fillStyle = '#3c291c';
-      rctx.fillRect(0, H - 5, W, 5);
-      // Viewport bracket so players see how wide their view is.
-      const vx0 = mapX(cam.x);
-      const vx1 = mapX(cam.x + CONFIG.viewWidth);
-      rctx.fillStyle = 'rgba(255,226,150,0.14)';
-      rctx.fillRect(vx0, 2, Math.max(4, vx1 - vx0), H - 4);
-      rctx.strokeStyle = 'rgba(255,226,150,0.6)';
-      rctx.strokeRect(vx0 + 0.5, 2.5, Math.max(4, vx1 - vx0), H - 5);
-      for (const s of world.shelters) {
-        rctx.fillStyle = '#d8c08a';
-        rctx.fillRect(mapX(s.x) - 2, H - 10, 5, 4);
-      }
-      for (const f of world.fires) {
-        rctx.fillStyle = '#ff8c2e';
-        rctx.fillRect(mapX(f.x) - 3, 11, 6, 6);
-        rctx.fillStyle = '#ffd23e';
-        rctx.fillRect(mapX(f.x) - 1, 12, 2, 3);
-      }
-      for (const w of world.wolves) {
-        if (!w.active) continue;
-        const wx = mapX(w.x);
-        rctx.fillStyle = w.kind === 'alpha' ? '#ffffff' : '#ff4e42';
-        rctx.fillRect(wx - 3, 9, 6, 6);
-        rctx.fillStyle = '#ff3a2a';
-        rctx.fillRect(wx - 2, 10, 4, 4);
-      }
-      if (world.bear.active) {
-        const bx = mapX(world.bear.x);
-        rctx.fillStyle = '#140c08';
-        rctx.fillRect(bx - 5, 7, 10, 10);
-        rctx.fillStyle = '#ff9a1a';
-        rctx.fillRect(bx - 4, 8, 8, 8);
-      }
-      const px = mapX(world.player.x);
-      rctx.fillStyle = '#fff4dc';
-      rctx.fillRect(px - 3, 14, 6, 4);
-      rctx.fillRect(px - 2, 11, 4, 3);
-      rctx.fillRect(px - 1, 8, 2, 3);
-      const threats = threatCount(world);
-      setText('radarLabel', threats > 0
-        ? `${threats} THREAT${threats > 1 ? 'S' : ''}${world.bear.active ? ' · BEAR' : ''}`
-        : 'CLEARING SAFE');
-    },
-
-    syncOverlays(world) {
-      const show = (id, on) => {
-        const el = document.getElementById(id);
-        if (el) el.classList.toggle('show', on);
-      };
-      show('overlay-title', world.state === 'title');
-      show('overlay-pause', world.state === 'paused');
-      show('overlay-end', world.state === 'over');
-      if (world.state === 'over') {
-        setText('endCause', (world.cause || 'Taken by the night').toUpperCase());
-        const days = Math.max(0, world.day - 1);
-        setText('endStats', `${days} day${days === 1 ? '' : 's'} survived · Score ${world.score} · ${world.repelled} repelled${world.bearsRepelled ? ` (${world.bearsRepelled} bear)` : ''} · ${world.gathered} gathered`);
-      }
-      if (world.state === 'paused') {
-        const p = world.player;
-        const need = p.hunger < 40 ? 'Eat: roast meat (C) or cook mushrooms (K).'
-          : p.warmth < 40 ? 'Warm up: build a fire (B) or light a torch (T).'
-          : world.phase === 'night' ? 'Survive the night: keep the fire lit, parry "!" lunges with Space.'
-          : 'Gather wood & stone (hold E) before dark, then build a fire (B).';
-        setText('pauseObjective', `Objective: ${need}`);
-      }
-    },
+  const setImg = (id, key) => {
+    const el = document.getElementById(id);
+    if (el && iconUrls[key]) el.src = iconUrls[key];
   };
-  return hud;
+  setImg('icon-hp', 'heart');
+  setImg('icon-hunger', 'drumstick');
+  setImg('icon-warmth', 'flame');
+  setImg('icon-phase', 'sun');
+  setImg('icon-weather', 'rain');
+  setImg('icon-score', 'star');
+  setImg('title-icon', 'fire');
+
+  for (const it of ITEMS) {
+    setImg(`inv-ico-${it.key}`, it.key);
+    slotElCache[it.key] = document.getElementById(`slot-${it.key}`);
+  }
+  for (const r of RECIPES) {
+    setImg(`craft-ico-${r.action}`, r.icon);
+    const btn = document.getElementById(`craft-${r.action}`);
+    craftElCache[r.action] = btn;
+    if (btn && onCraftClick) {
+      btn.addEventListener('click', () => onCraftClick(r.action));
+    }
+  }
+  const verEl = document.getElementById('versionBadge');
+  if (verEl) verEl.textContent = VERSION;
+  const pauseVer = document.getElementById('pauseVersion');
+  if (pauseVer) pauseVer.textContent = `EMBERWOOD SURVIVAL ${VERSION}`;
+}
+
+// Map each inventory slot's DOM box into canvas screen coordinates (1280x720) for flying pickup popups.
+export function getInventorySlotCenters() {
+  const out = {};
+  const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
+  const scaleX = stageRect && stageRect.width ? CONFIG.viewW / stageRect.width : 1;
+  const scaleY = stageRect && stageRect.height ? CONFIG.viewH / stageRect.height : 1;
+  for (let i = 0; i < ITEMS.length; i++) {
+    const k = ITEMS[i].key;
+    const el = slotElCache[k];
+    if (el && stageRect && stageRect.width > 0) {
+      const r = el.getBoundingClientRect();
+      out[k] = {
+        x: Math.round((r.left - stageRect.left + r.width * 0.5) * scaleX),
+        y: Math.round((r.top - stageRect.top + r.height * 0.5) * scaleY),
+      };
+    } else {
+      out[k] = { x: 46 + i * 68, y: 668 };
+    }
+  }
+  return out;
+}
+
+function drawRadar(world, cam) {
+  const rc = document.getElementById('radarCanvas');
+  if (!rc) return;
+  const rctx = rc.getContext('2d');
+  rctx.imageSmoothingEnabled = false;
+  const W = rc.width;
+  const H = rc.height;
+  rctx.clearRect(0, 0, W, H);
+  // Dark forest strip background + ground line.
+  rctx.fillStyle = '#18110c';
+  rctx.fillRect(0, 0, W, H);
+  rctx.fillStyle = '#3c291c';
+  rctx.fillRect(0, H - 5, W, 5);
+
+  const mapX = (x) => Math.round((x / CONFIG.worldWidth) * (W - 8)) + 4;
+
+  // Visible zoomed camera bracket on the radar so players see how wide their viewport is.
+  if (cam) {
+    const vx0 = mapX(cam.x);
+    const vx1 = mapX(cam.x + cam.viewWorldW);
+    rctx.fillStyle = 'rgba(255, 226, 150, 0.14)';
+    rctx.fillRect(vx0, 2, Math.max(4, vx1 - vx0), H - 4);
+    rctx.strokeStyle = 'rgba(255, 201, 74, 0.55)';
+    rctx.lineWidth = 1;
+    rctx.strokeRect(vx0 + 0.5, 1.5, Math.max(4, vx1 - vx0) - 1, H - 3);
+  }
+
+  // Shelters (tan ticks), campfires (orange squares), wolves (red blips), bear (big amber square), player (bright white triangle).
+  for (const s of world.shelters) {
+    rctx.fillStyle = '#d8c08a';
+    rctx.fillRect(mapX(s.x) - 2, H - 10, 5, 4);
+  }
+  for (const f of world.fires) {
+    const fx = mapX(f.x);
+    rctx.fillStyle = '#ff8c2e';
+    rctx.fillRect(fx - 3, 11, 6, 6);
+    rctx.fillStyle = '#ffd23e';
+    rctx.fillRect(fx - 1, 12, 2, 3);
+  }
+  for (const w of world.wolves) {
+    if (!w.active) continue;
+    const wx = mapX(w.x);
+    rctx.fillStyle = w.kind === 'alpha' ? '#ffffff' : '#ff4e42';
+    rctx.fillRect(wx - 3, 9, 6, 6);
+    rctx.fillStyle = '#ff3a2a';
+    rctx.fillRect(wx - 2, 10, 4, 4);
+  }
+  if (world.bear.active) {
+    const bx = mapX(world.bear.x);
+    rctx.fillStyle = '#140c08';
+    rctx.fillRect(bx - 5, 7, 10, 10);
+    rctx.fillStyle = '#ff9a1a';
+    rctx.fillRect(bx - 4, 8, 8, 8);
+  }
+  const px = mapX(world.player.x);
+  rctx.fillStyle = '#fff4dc';
+  rctx.fillRect(px - 3, 14, 6, 4);
+  rctx.fillRect(px - 2, 11, 4, 3);
+  rctx.fillRect(px - 1, 8, 2, 3);
+}
+
+export function updateHud(world, cam) {
+  const p = world.player;
+  const phaseName = world.phase === 'day' ? 'DAY' : world.phase === 'dusk' ? 'DUSK' : 'NIGHT';
+  setText('dayLabel', `DAY ${world.day} · ${phaseName}`);
+
+  const phaseIcon = document.getElementById('icon-phase');
+  const wantPhaseKey = world.phase === 'night' ? 'moon' : 'sun';
+  if (phaseIcon && hudCache._phaseKey !== wantPhaseKey && iconUrls[wantPhaseKey]) {
+    hudCache._phaseKey = wantPhaseKey;
+    phaseIcon.src = iconUrls[wantPhaseKey];
+  }
+
+  const rainBadge = document.getElementById('weatherPill');
+  if (rainBadge) {
+    setClass(rainBadge, 'rain', world.weather === 'rain');
+    setText('weatherLabel', world.weather === 'rain' ? 'RAIN' : 'CLEAR');
+  }
+  const waveEl = document.getElementById('waveLabel');
+  const waveText = world.phase === 'night' ? `WAVE ${world.wave.index}/${Math.max(1, world.wave.total)}` : '';
+  setText('waveLabel', waveText);
+  if (waveEl) waveEl.style.display = waveText ? 'inline-block' : 'none';
+
+  setBar('hpBar', p.hp, p.hp < 30 ? '#ff3a2a' : TOKENS.health);
+  setText('hpNum', String(Math.ceil(p.hp)));
+  setBar('hungerBar', p.hunger, TOKENS.hunger);
+  setText('hungerNum', String(Math.ceil(p.hunger)));
+  setBar('warmthBar', p.warmth, p.warmth < 30 ? '#68b8ff' : TOKENS.warmth);
+  setText('warmthNum', String(Math.ceil(p.warmth)));
+  setText('scoreNum', String(world.score));
+
+  const badges = [];
+  if (p.axe2) badges.push('AXE II');
+  if (p.spears > 0) badges.push(`SPEAR ×${p.spears}`);
+  if (p.torchLeft > 0) badges.push(`TORCH ${Math.ceil(p.torchLeft)}s`);
+  setText('weaponBadge', badges.join(' · '));
+
+  // 7-slot inventory counts + gain bump animation.
+  for (const it of ITEMS) {
+    setText(`inv-${it.key}`, String(world.inv[it.key]));
+    const slot = slotElCache[it.key];
+    if (slot) {
+      const bump = world.uiFx.slotBump[it.key] || 0;
+      const on = bump > 0.05;
+      slot.classList.toggle('bump', on);
+      if (on) {
+        const sc = (1 + bump * 0.16).toFixed(3);
+        const ty = (-Math.round(bump * 6));
+        slot.style.transform = `translateY(${ty}px) scale(${sc})`;
+      } else if (slot.style.transform) {
+        slot.style.transform = '';
+      }
+    }
+  }
+
+  // Craft bar affordability + craft pulse.
+  const afford = {
+    fire: world.inv.wood >= 5 && world.inv.stone >= 3,
+    wall: world.inv.wood >= 4,
+    trap: world.inv.wood >= 3 && world.inv.stone >= 2,
+    torch: world.inv.wood >= 1,
+    axe2: !p.axe2 && world.inv.wood >= 6 && world.inv.stone >= 4,
+    shelter: world.inv.wood >= 8 && world.inv.stone >= 4,
+    bandage: world.inv.berries >= 2,
+    spear: world.inv.wood >= 4 && world.inv.stone >= 2,
+    herb: world.inv.herb > 0,
+    roast: world.inv.meat > 0,
+    cook: world.inv.mushroom > 0,
+  };
+  for (const [act, ok] of Object.entries(afford)) {
+    const el = craftElCache[act];
+    setClass(el, 'dim', !ok);
+    const pulse = world.uiFx.craftPulse[act] || 0;
+    if (el) el.classList.toggle('pulse', pulse > 0.08);
+  }
+
+  // Day / wave forecast banner.
+  const banner = document.getElementById('banner');
+  if (banner) {
+    banner.classList.toggle('show', world.banner.t > 0 && world.state === 'playing');
+    if (world.banner.t > 0) {
+      setText('bannerTitle', world.banner.title);
+      setText('bannerSub', world.banner.sub);
+    }
+  }
+
+  // Radar minimap + threat count label.
+  drawRadar(world, cam);
+  const threats = world.wolves.filter((w) => w.active).length + (world.bear.active ? 1 : 0);
+  const rLabel = threats > 0
+    ? `${threats} THREAT${threats > 1 ? 'S' : ''}${world.bear.active ? ' · BEAR' : ''}`
+    : 'CLEARING SAFE';
+  setText('radarLabel', rLabel);
+  const rEl = document.getElementById('radarLabel');
+  if (rEl) rEl.classList.toggle('alert', threats > 0);
 }

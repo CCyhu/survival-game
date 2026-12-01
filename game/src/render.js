@@ -1,551 +1,476 @@
-// Canvas renderer: sky, parallax, ground, nodes, structures, characters,
-// threats, effects, lighting and weather — all drawn to a 640x360 world
-// canvas, then upscaled 2x (integer) to the display canvas with smoothing
-// off, so every pixel stays crisp. One file, one job: drawing.
-// The world canvas IS the viewport: every draw converts world x to screen x
-// with (x - camX), so no context transform can drift the pixel grid.
-import { CONFIG } from './config.js';
-import { drawSprite, drawSpriteFlipped } from './pixelart.js';
-import { mulberry32 } from './rng.js';
-import { shakeOffset } from './camera.js';
-import { SKY, darkness, fireFlicker, isRaining } from './lighting.js';
-import { threatCount, effectiveFireRadius } from './world.js';
+// Crisp pixel-art world renderer: offscreen parallax strips, zoomed integer sprite pass, shadows, threats and HUD dispatch.
+import { CONFIG, FONT } from './config.js';
+import { heroFrames, wolfFrames, bearFrames } from './sprites-characters.js';
+import { propFrames, iconFrames } from './sprites-props.js';
+import { drawSprite } from './pixelart.js';
+import { isVisibleX, worldToScreenX, worldToScreenY } from './camera.js';
+import {
+  drawSkyAndAtmosphere,
+  computeFireRim,
+  drawRimLight,
+  drawDarknessAndFirelight,
+  drawNightEmissives,
+  drawWeather,
+} from './lighting.js';
+import { drawWorldEffects, drawScreenEffects } from './effects.js';
+import { initHud, updateHud, getInventorySlotCenters } from './hud.js';
 
-let worldCanvas = null;
-let worldCtx = null;
-let darkCanvas = null;
-let darkCtx = null;
-let mountainsFar = null;
-let treelineNear = null;
+const VIEW_W = CONFIG.viewW;
+const GROUND = CONFIG.groundY;
+
+let S = null;
+let farStrip = null;
+let nearStrip = null;
 let groundStrip = null;
-let stars = [];
 
-// Pre-render static strips once (web-gamedev offscreen rule).
-function makeStrip(w, h, draw) {
+function makeOffscreen(w, h) {
   const cv = document.createElement('canvas');
-  cv.width = w; cv.height = h;
-  draw(cv.getContext('2d'), w, h);
-  return cv;
+  cv.width = w;
+  cv.height = h;
+  const cx = cv.getContext('2d');
+  cx.imageSmoothingEnabled = false;
+  return [cv, cx];
 }
 
-export function initRenderer() {
-  worldCanvas = document.createElement('canvas');
-  worldCanvas.width = CONFIG.viewWidth;
-  worldCanvas.height = CONFIG.viewHeight;
-  worldCtx = worldCanvas.getContext('2d');
-  worldCtx.imageSmoothingEnabled = false;
-  // The night overlay lives on its OWN canvas: punching light holes with
-  // destination-out must never erase the world underneath (the v5.1 bug
-  // erased the campfire flame and part of the player instead).
-  darkCanvas = document.createElement('canvas');
-  darkCanvas.width = CONFIG.viewWidth;
-  darkCanvas.height = CONFIG.viewHeight;
-  darkCtx = darkCanvas.getContext('2d');
+// Pre-render tiled parallax treelines and detailed autumn ground floor once at startup.
+function buildBackgrounds(props) {
+  const drawWrapped = (cx, img, x, y, w, h, stripW) => {
+    cx.drawImage(img, x, y, w, h);
+    if (x < 0) cx.drawImage(img, x + stripW, y, w, h);
+    if (x + w > stripW) cx.drawImage(img, x - stripW, y, w, h);
+  };
 
-  const rng = mulberry32(99);
-  mountainsFar = makeStrip(640, 120, (c) => {
-    c.fillStyle = '#8a7a8a';
-    c.beginPath();
-    c.moveTo(0, 120);
-    let x = 0;
-    while (x < 640) {
-      const peak = 30 + rng() * 55;
-      const wdt = 60 + rng() * 90;
-      c.lineTo(x + wdt / 2, 120 - peak);
-      c.lineTo(x + wdt, 120);
-      x += wdt;
-    }
-    c.lineTo(640, 120);
-    c.closePath();
-    c.fill();
-  });
-  treelineNear = makeStrip(640, 90, (c) => {
-    c.fillStyle = '#2c4f22';
-    for (let x = 0; x < 640; x += 14) {
-      const h = 34 + rng() * 40;
-      c.beginPath();
-      c.moveTo(x, 90);
-      c.lineTo(x + 7, 90 - h);
-      c.lineTo(x + 14, 90);
-      c.closePath();
-      c.fill();
-    }
-  });
-  groundStrip = makeStrip(640, 60, (c) => {
-    c.fillStyle = '#6b5a2e';
-    c.fillRect(0, 0, 640, 60);
-    for (let i = 0; i < 420; i++) {
-      const cols = ['#7a6a38', '#5d4f26', '#8a7a42', '#a85a1e'];
-      c.fillStyle = cols[Math.floor(rng() * cols.length)];
-      c.fillRect(Math.floor(rng() * 640), Math.floor(rng() * 60), 2, 2);
-    }
-    for (let i = 0; i < 26; i++) {
-      c.fillStyle = '#4a6b2f';
-      const x = Math.floor(rng() * 640);
-      c.fillRect(x, 6 + Math.floor(rng() * 20), 1, 4);
-      c.fillRect(x + 2, 6 + Math.floor(rng() * 20), 1, 3);
-    }
-  });
-  stars = [];
-  for (let i = 0; i < 70; i++) {
-    stars.push({ x: rng() * 640, y: rng() * 150, tw: rng() * Math.PI * 2 });
+  // Far treeline (world-space units, seamlessly wrapped across 960 world px).
+  const [fc, fctx] = makeOffscreen(960, 128);
+  farStrip = fc;
+  for (let x = 0; x < 960; x += 64) {
+    const spr = props.pines[(x / 64) % props.pines.length | 0];
+    const h = 76 + ((x * 29) % 34);
+    const w = Math.round((spr.w / spr.h) * h);
+    drawWrapped(fctx, spr.img, x, 128 - h, w, h, 960);
   }
-}
+  fctx.globalCompositeOperation = 'source-atop';
+  fctx.fillStyle = 'rgba(28, 48, 72, 0.56)';
+  fctx.fillRect(0, 0, 960, 128);
+  fctx.globalCompositeOperation = 'source-over';
 
-function drawSky(ctx, world) {
-  const [top, horizon] = SKY[world.phase];
-  const g = ctx.createLinearGradient(0, 0, 0, CONFIG.groundY);
-  g.addColorStop(0, top);
-  g.addColorStop(1, horizon);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.groundY);
-}
-
-function drawSunMoon(ctx, world) {
-  if (world.phase === 'day' || world.phase === 'dusk') {
-    const t = world.dayTime / CONFIG.dayEnd;
-    const sx = 60 + t * 420;
-    const sy = 150 - Math.sin(t * Math.PI) * 90;
-    ctx.fillStyle = '#ffd23e';
-    ctx.fillRect(Math.round(sx) - 10, Math.round(sy) - 10, 20, 20);
-    ctx.fillStyle = '#fff3b0';
-    ctx.fillRect(Math.round(sx) - 6, Math.round(sy) - 6, 12, 12);
+  // Near treeline: alternating deep pines and muted autumn oaks, seamlessly wrapped.
+  const [nc, nctx] = makeOffscreen(960, 148);
+  nearStrip = nc;
+  for (let x = 0; x < 960; x += 80) {
+    const isOak = ((x / 80) | 0) % 4 === 2;
+    const spr = isOak
+      ? props.oaks[Math.abs((x * 3) | 0) % props.oaks.length]
+      : props.pines[Math.abs((x * 5) | 0) % props.pines.length];
+    const scale = isOak ? 0.85 : 0.92;
+    const w = Math.round(spr.w * scale);
+    const h = Math.round(spr.h * scale);
+    drawWrapped(nctx, spr.img, x - 12, 148 - h, w, h, 960);
   }
-  if (world.phase === 'night') {
-    const t = (world.dayTime - CONFIG.duskEnd) / (CONFIG.daySeconds - CONFIG.duskEnd);
-    const mx = 480 - t * 360;
-    const my = 60 + Math.sin(t * Math.PI) * 30;
-    // Pale pixel moon with crater squares and a soft halo, big enough to
-    // read as a moon (a dark cut made it read as a thin grey sliver before).
-    ctx.fillStyle = 'rgba(232,228,218,0.12)';
-    ctx.fillRect(Math.round(mx) - 17, Math.round(my) - 17, 34, 34);
-    ctx.fillStyle = '#e8e4da';
-    ctx.fillRect(Math.round(mx) - 12, Math.round(my) - 12, 24, 24);
-    ctx.fillStyle = '#b8b4ac';
-    ctx.fillRect(Math.round(mx) - 6, Math.round(my) - 5, 5, 5);
-    ctx.fillRect(Math.round(mx) + 3, Math.round(my) + 3, 4, 4);
-    for (const s of stars) {
-      const a = 0.4 + 0.6 * Math.abs(Math.sin(world.time * 0.8 + s.tw));
-      ctx.globalAlpha = a;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(Math.round(s.x), Math.round(s.y), 2, 2);
-    }
-    ctx.globalAlpha = 1;
+  nctx.globalCompositeOperation = 'source-atop';
+  nctx.fillStyle = 'rgba(18, 30, 26, 0.44)';
+  nctx.fillRect(0, 0, 960, 148);
+  nctx.globalCompositeOperation = 'source-over';
+
+  // Ground strip: crisp 32x32 world tiles (no stretching!).
+  const [gc, gctx] = makeOffscreen(640, 96);
+  groundStrip = gc;
+  const tops = props.groundTop;
+  const subs = props.groundSub;
+  for (let x = 0; x < 640; x += 32) {
+    const ti = ((x / 32) * 7) % tops.length;
+    gctx.drawImage(tops[ti].img, x, 0);
+    gctx.drawImage(subs[(x / 32) % subs.length].img, x, 32);
+    gctx.drawImage(subs[((x / 32) + 1) % subs.length].img, x, 64);
   }
-  if (world.phase !== 'night') {
-    // Pixel puffs, not flat bars: stepped clusters of soft white squares
-    // drifting at two speeds, so the sky never shows a plain rectangle.
-    drawCloud(ctx, world, 0.55, 0.5);
-    drawCloud(ctx, world, 0.85, 0.35);
-  }
+  // Crisp dark rim on the top grass edge so ground clearly separates from silhouettes.
+  gctx.fillStyle = 'rgba(20, 12, 8, 0.42)';
+  gctx.fillRect(0, 0, 640, 2);
 }
 
-// One drifting cloud: three stepped puffs of white squares at low alpha.
-function drawCloud(ctx, world, alpha, speed) {
-  const span = 760;
-  const base = ((world.time * 6 * speed) % span) - 60;
-  const puffs = [
-    { dx: 0, dy: 0, w: 64 },
-    { dx: 90, dy: 26, w: 52 },
-    { dx: 200, dy: 8, w: 70 },
-  ];
-  ctx.fillStyle = `rgba(255,255,255,${alpha})`;
-  for (const p of puffs) {
-    const x = Math.round(base + p.dx);
-    const y = 36 + p.dy;
-    // Stepped silhouette: narrow top row, wide middle, wide base.
-    ctx.fillRect(x + 10, y, p.w - 20, 5);
-    ctx.fillRect(x + 4, y + 5, p.w - 8, 5);
-    ctx.fillRect(x, y + 10, p.w, 5);
+export function initRenderer(onCraftClick) {
+  if (S) return S;
+  const props = propFrames();
+  const icons = iconFrames();
+  S = {
+    ...heroFrames(),
+    ...wolfFrames(),
+    ...bearFrames(),
+    ...props,
+    icons,
+  };
+  buildBackgrounds(props);
+  initHud(icons, onCraftClick);
+  return S;
+}
+
+function getWolfSprite(w, spr) {
+  if (w.state === 'lunge') {
+    if (w.kind === 'alpha') return spr.alphaLunge;
+    if (w.kind === 'prowler') return spr.prowlerLunge;
+    return spr.timberLunge;
   }
+  const f = Math.floor(w.walkPhase) % 2 === 0;
+  if (w.kind === 'alpha') return f ? spr.alphaRunA : spr.alphaRunB;
+  if (w.kind === 'prowler') return f ? spr.prowlerRunA : spr.prowlerRunB;
+  return f ? spr.timberRunA : spr.timberRunB;
 }
 
-function drawParallax(ctx, camX, world) {
-  const farOff = -Math.round((camX * 0.25) % 640);
-  ctx.drawImage(mountainsFar, farOff, CONFIG.groundY - 120);
-  ctx.drawImage(mountainsFar, farOff + 640, CONFIG.groundY - 120);
-  const nearOff = -Math.round((camX * 0.5) % 640);
-  ctx.drawImage(treelineNear, nearOff, CONFIG.groundY - 88);
-  ctx.drawImage(treelineNear, nearOff + 640, CONFIG.groundY - 88);
-  if (world.phase === 'night') {
-    ctx.fillStyle = 'rgba(12,18,48,0.25)';
-    ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.groundY);
-  } else if (world.phase === 'dusk') {
-    ctx.fillStyle = 'rgba(232,137,74,0.18)';
-    ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.groundY);
+function getBearSprite(b, spr) {
+  if (b.state === 'lunge' || b.state === 'telegraph') return spr.bearAttack;
+  return Math.floor(b.walkPhase) % 2 === 0 ? spr.bearWalkA : spr.bearWalkB;
+}
+
+function drawGroundShadow(ctx, cx, w, h = 6, alpha = 0.44) {
+  ctx.fillStyle = `rgba(12, 8, 6, ${alpha})`;
+  const rx = Math.round(w / 2);
+  const ry = Math.round(h / 2);
+  const x = Math.round(cx);
+  const y = Math.round(GROUND + 2);
+  // Crisp pixel-stepped shadow oval.
+  ctx.fillRect(x - rx + 4, y - ry, w - 8, h);
+  ctx.fillRect(x - rx, y - ry + 1, w, Math.max(2, h - 2));
+}
+
+function drawMiniHpBar(ctx, cx, topY, w, hp, maxHp, isBoss = false) {
+  const bw = Math.round(w);
+  const bh = isBoss ? 6 : 4;
+  const bx = Math.round(cx - bw / 2);
+  const by = Math.round(topY);
+  ctx.fillStyle = '#140c08';
+  ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
+  ctx.fillStyle = '#3a1a18';
+  ctx.fillRect(bx, by, bw, bh);
+  const fill = Math.max(0, Math.round(bw * (hp / maxHp)));
+  ctx.fillStyle = isBoss ? '#ff7a1a' : '#ff4e42';
+  ctx.fillRect(bx, by, fill, bh);
+  ctx.fillStyle = 'rgba(255, 240, 210, 0.35)';
+  ctx.fillRect(bx, by, fill, 1);
+}
+
+// Draw the zoomed crisp world layer (everything integer-snapped at cam.zoom).
+function drawWorldLayer(ctx, world, cam) {
+  const spr = S;
+  const camX = Math.round(cam.x);
+  const vw = cam.viewWorldW;
+  const p = world.player;
+
+  ctx.save();
+  ctx.translate(cam.shakeX, cam.shakeY);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.imageSmoothingEnabled = false;
+
+  // Parallax treelines (integer positions).
+  const farOff = -Math.round((camX * 0.22) % 960);
+  const nearOff = -Math.round((camX * 0.46) % 960);
+  ctx.globalAlpha = world.phase === 'night' ? 0.6 : 0.92;
+  for (let x = farOff - 960; x < vw + 960; x += 960) {
+    ctx.drawImage(farStrip, Math.round(x), GROUND - 124);
   }
-}
-
-function drawGround(ctx, camX) {
-  const off = -Math.round(camX % 640);
-  ctx.drawImage(groundStrip, off, CONFIG.groundY);
-  ctx.drawImage(groundStrip, off + 640, CONFIG.groundY);
-  ctx.fillStyle = '#4a3d20';
-  ctx.fillRect(0, CONFIG.groundY, CONFIG.viewWidth, 2);
-}
-
-function nodeSprite(n, props) {
-  switch (n.kind) {
-    case 'oak': return n.variant % 2 === 0 ? props.oakA : props.oakB;
-    case 'pine': return n.variant % 2 === 0 ? props.pineA : props.pineB;
-    case 'rock': return props.rock;
-    case 'bush': return props.bush;
-    case 'mushroom': return props.mushroom;
-    case 'herb': return props.herb;
-    default: return props.oakA;
+  ctx.globalAlpha = world.phase === 'night' ? 0.78 : 1;
+  for (let x = nearOff - 960; x < vw + 960; x += 960) {
+    ctx.drawImage(nearStrip, Math.round(x), GROUND - 144);
   }
-}
+  ctx.globalAlpha = 1;
 
-function drawNodes(ctx, world, props, camX) {
+  // Ground strip (integer tiled).
+  const gOff = -Math.round(camX % 640);
+  for (let x = gOff - 640; x < vw + 640; x += 640) {
+    ctx.drawImage(groundStrip, Math.round(x), GROUND);
+  }
+
+  // Gather nodes (trees, rocks, berry bushes, mushrooms, herbs).
   for (const n of world.nodes) {
-    if (n.hp <= 0) continue;
-    const spr = nodeSprite(n, props);
-    const shakeX = n.shakeT > 0 ? Math.round((Math.random() * 2 - 1) * 2) : 0;
-    const sx = Math.round(n.x - camX - spr.width / 2 + shakeX);
-    const sy = CONFIG.groundY - spr.height + 2;
-    if (sx < -spr.width || sx > CONFIG.viewWidth) continue;
-    drawSprite(ctx, spr, sx, sy);
-    if (n.hp < n.maxHp) {
-      ctx.fillStyle = 'rgba(36,26,18,0.35)';
-      ctx.fillRect(sx, sy, spr.width, spr.height);
+    if (n.hp <= 0 || !isVisibleX(cam, n.x, 90)) continue;
+    const jx = n.shakeT > 0 ? Math.round(Math.sin(n.shakeT * 90) * 2) : 0;
+    const sx = Math.round(n.x - camX) + jx;
+    let img;
+    if (n.kind === 'oak') img = spr.oaks[n.variant % spr.oaks.length];
+    else if (n.kind === 'pine') img = spr.pines[n.variant % spr.pines.length];
+    else if (n.kind === 'rock') img = spr.rock;
+    else if (n.kind === 'bush') img = spr.bush;
+    else if (n.kind === 'mushroom') img = spr.mushroom;
+    else img = spr.herb;
+
+    const bob = (n.kind === 'mushroom' || n.kind === 'herb') ? Math.round(Math.sin(world.time * 2.4 + n.x) * 1) : 0;
+    drawGroundShadow(ctx, sx, Math.min(54, Math.round(img.w * 0.65)), 5, 0.34);
+    drawSprite(ctx, img, sx - Math.round(img.w / 2), GROUND - img.h + bob);
+
+    // Active gather progress ring above the node.
+    if (p.gatherNode === n && p.gatherT > 0) {
+      const isTree = n.kind === 'oak' || n.kind === 'pine';
+      const needT = (isTree && p.axe2) ? CONFIG.gatherTime * 0.6 : CONFIG.gatherTime;
+      const frac = Math.min(1, p.gatherT / needT);
+      const ry = Math.max(46, GROUND - img.h - 14);
+      ctx.strokeStyle = '#140c08';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(sx, ry, 10, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = '#ffc94a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(sx, ry, 10, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
+      ctx.stroke();
     }
   }
-}
 
-function drawStructures(ctx, world, props, camX) {
-  const frame = Math.floor(world.time * 6) % 2 === 0 ? props.fireA : props.fireB;
-  for (const f of world.fires) {
-    const sx = Math.round(f.x - camX - frame.width / 2);
-    if (sx < -40 || sx > CONFIG.viewWidth + 40) continue;
-    drawSprite(ctx, frame, sx, CONFIG.groundY - frame.height + 2);
-  }
-  for (const w of world.walls) {
-    const spr = props.wall;
-    const sx = Math.round(w.x - camX - spr.width / 2);
-    if (sx < -40 || sx > CONFIG.viewWidth + 40) continue;
-    drawSprite(ctx, spr, sx, CONFIG.groundY - spr.height + 2);
-  }
-  for (const t of world.traps) {
-    if (!t.armed) continue;
-    const spr = props.trap;
-    const sx = Math.round(t.x - camX - spr.width / 2);
-    if (sx < -40 || sx > CONFIG.viewWidth + 40) continue;
-    drawSprite(ctx, spr, sx, CONFIG.groundY - spr.height + 2);
-  }
+  // Shelters (drawn behind hero so hero stands snugly under the roof).
   for (const s of world.shelters) {
-    const spr = props.shelter;
-    const sx = Math.round(s.x - camX - spr.width / 2);
-    if (sx < -60 || sx > CONFIG.viewWidth + 60) continue;
-    drawSprite(ctx, spr, sx, CONFIG.groundY - spr.height + 2);
+    if (!isVisibleX(cam, s.x, 100)) continue;
+    const sx = Math.round(s.x - camX);
+    drawGroundShadow(ctx, sx, spr.shelter.w - 14, 6, 0.36);
+    drawSprite(ctx, spr.shelter, sx - Math.round(spr.shelter.w / 2), GROUND - spr.shelter.h + 2);
   }
-}
 
-function drawPlayer(ctx, world, chars, camX) {
-  const p = world.player;
-  let spr;
-  if (p.flashT > 0 || p.hurtT > 0.15) spr = chars.survivor.flash;
-  else if (p.hurtT > 0) spr = chars.survivor.hurt;
-  else if (p.swingT > 0) spr = chars.survivor.attack;
-  else if (p.moving) spr = Math.floor(p.walkPhase) % 2 === 0 ? chars.survivor.walkA : chars.survivor.walkB;
-  else spr = chars.survivor.idle;
-  const bob = p.moving && Math.floor(p.walkPhase) % 2 === 1 ? -1 : 0;
-  const x = Math.round(p.x - camX - spr.width / 2);
-  const y = CONFIG.groundY - spr.height + 2 + bob;
-  if (p.facing >= 0) drawSprite(ctx, spr, x, y);
-  else drawSpriteFlipped(ctx, spr, x, y);
-  if (p.torchLeft > 0) {
-    ctx.strokeStyle = 'rgba(255,210,62,0.8)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(Math.round(p.x - camX), CONFIG.groundY - 34, 16 + Math.sin(world.time * 9) * 2, 0, Math.PI * 2);
-    ctx.stroke();
+  // Campfires (logs/stones + animated 3-frame flame).
+  const flameIdx = Math.floor(world.time * 8) % spr.flames.length;
+  const flameSpr = spr.flames[flameIdx];
+  for (const f of world.fires) {
+    if (!isVisibleX(cam, f.x, 80)) continue;
+    const sx = Math.round(f.x - camX);
+    drawGroundShadow(ctx, sx, 46, 6, 0.42);
+    drawSprite(ctx, spr.fireBase, sx - Math.round(spr.fireBase.w / 2), GROUND - spr.fireBase.h + 2);
+    drawSprite(ctx, flameSpr, sx - Math.round(flameSpr.w / 2), GROUND - flameSpr.h - 4);
   }
-}
 
-function drawWolf(ctx, world, w, chars, camX) {
-  const set = w.kind === 'alpha' ? chars.alpha : w.kind === 'prowler' ? chars.prowler : chars.timber;
-  const spr = w.flashT > 0 ? set.flash : set.run;
-  const bob = Math.floor(w.walkPhase) % 2 === 0 ? 0 : -1;
-  const x = Math.round(w.x - camX - spr.width / 2);
-  const y = CONFIG.groundY - spr.height + 2 + bob;
-  if (x < -spr.width || x > CONFIG.viewWidth) return;
-  if (w.facing >= 0) drawSpriteFlipped(ctx, spr, x, y);
-  else drawSprite(ctx, spr, x, y);
-  if (w.state === 'telegraph') {
-    const pulse = 1 + Math.sin(world.time * 18) * 0.25;
-    const size = Math.round(16 * pulse);
-    ctx.fillStyle = '#ff3b30';
-    ctx.font = `bold ${size}px monospace`;
-    ctx.textAlign = 'center';
-    ctx.fillText('!', Math.round(w.x - camX), y - 8);
+  // Wooden defensive palisade walls.
+  for (const w of world.walls) {
+    if (!isVisibleX(cam, w.x, 80)) continue;
+    const sx = Math.round(w.x - camX);
+    drawGroundShadow(ctx, sx, spr.wall.w, 6, 0.42);
+    ctx.globalAlpha = 0.45 + 0.55 * (w.hp / 3);
+    drawSprite(ctx, spr.wall, sx - Math.round(spr.wall.w / 2), GROUND - spr.wall.h + 2);
+    ctx.globalAlpha = 1;
+    if (w.hp < 3) drawMiniHpBar(ctx, sx, GROUND - spr.wall.h - 6, 30, w.hp, 3);
   }
-  if (w.kind === 'alpha' && w.hp < w.maxHp) {
-    ctx.fillStyle = '#241a12';
-    ctx.fillRect(Math.round(w.x - camX) - 16, y - 6, 32, 4);
-    ctx.fillStyle = '#ff3b30';
-    ctx.fillRect(Math.round(w.x - camX) - 16, y - 6, Math.round(32 * (w.hp / w.maxHp)), 4);
-  }
-}
 
-function drawBear(ctx, world, chars, camX) {
+  // Spike traps.
+  for (const t of world.traps) {
+    if (!t.armed || !isVisibleX(cam, t.x, 60)) continue;
+    const sx = Math.round(t.x - camX);
+    drawGroundShadow(ctx, sx, spr.trap.w, 4, 0.35);
+    drawSprite(ctx, spr.trap, sx - Math.round(spr.trap.w / 2), GROUND - spr.trap.h + 2);
+  }
+
+  // Ambient falling autumn leaves (day/dusk) & drifting fireflies (night).
+  if (world.phase !== 'night') {
+    for (const l of world.leaves) {
+      if (!isVisibleX(cam, l.x, 20)) continue;
+      ctx.fillStyle = l.color;
+      ctx.fillRect(Math.round(l.x - camX), Math.round(l.y), 3, 2);
+    }
+  } else {
+    for (const f of world.fireflies) {
+      if (!isVisibleX(cam, f.x, 20)) continue;
+      const a = 0.35 + 0.55 * Math.abs(Math.sin(f.phase * 2.2));
+      ctx.fillStyle = `rgba(210, 245, 110, ${a})`;
+      ctx.fillRect(Math.round(f.x - camX), Math.round(f.y), 2, 2);
+    }
+  }
+
+  // Wolves (timber, prowler, alpha) — with ground shadow, fire rim-light & hit flash.
+  for (const w of world.wolves) {
+    if (!w.active || !isVisibleX(cam, w.x, 100)) continue;
+    const img = getWolfSprite(w, spr);
+    const sx = Math.round(w.x - camX);
+    const flip = w.facing < 0;
+    const lungeLift = w.state === 'lunge' ? -6 : 0;
+    const dx = sx - Math.round(img.w / 2);
+    const dy = GROUND - img.h + 2 + lungeLift;
+    drawGroundShadow(ctx, sx, Math.round(img.w * 0.78), 7, 0.48);
+    drawSprite(ctx, img, dx, dy, flip);
+    drawRimLight(ctx, img, dx, dy, flip, computeFireRim(world, w.x));
+    if (w.flashT > 0) drawSprite(ctx, img, dx, dy, flip, 'flash', Math.min(0.92, w.flashT * 6));
+    if (w.hp < w.maxHp) drawMiniHpBar(ctx, sx, dy - 7, w.kind === 'alpha' ? 46 : 32, w.hp, w.maxHp);
+  }
+
+  // Day 3 Boss Bear — chunky silhouette, shadow, rim-light, hit flash & boss health bar.
   const b = world.bear;
-  if (!b.active) return;
-  const spr = b.flashT > 0 ? chars.bear.flash : b.swipeT > 0 ? chars.bear.swipe : chars.bear.idle;
-  const x = Math.round(b.x - camX - spr.width / 2);
-  const y = CONFIG.groundY - spr.height + 2;
-  if (x < -spr.width || x > CONFIG.viewWidth) return;
-  if (b.facing >= 0) drawSpriteFlipped(ctx, spr, x, y);
-  else drawSprite(ctx, spr, x, y);
-  ctx.fillStyle = '#241a12';
-  ctx.fillRect(Math.round(b.x - camX) - 24, y - 10, 48, 5);
-  ctx.fillStyle = '#ff3b30';
-  ctx.fillRect(Math.round(b.x - camX) - 24, y - 10, Math.round(48 * (b.hp / b.maxHp)), 5);
-}
+  if (b.active && isVisibleX(cam, b.x, 120)) {
+    const img = getBearSprite(b, spr);
+    const sx = Math.round(b.x - camX);
+    const flip = b.facing < 0;
+    const dx = sx - Math.round(img.w / 2);
+    const dy = GROUND - img.h + 2;
+    drawGroundShadow(ctx, sx, Math.round(img.w * 0.84), 8, 0.54);
+    drawSprite(ctx, img, dx, dy, flip);
+    drawRimLight(ctx, img, dx, dy, flip, computeFireRim(world, b.x));
+    if (b.flashT > 0) drawSprite(ctx, img, dx, dy, flip, 'flash', Math.min(0.92, b.flashT * 6));
+    drawMiniHpBar(ctx, sx, dy - 10, 62, b.hp, b.maxHp, true);
+  }
 
-function drawEffects(ctx, world, props, camX) {
-  for (const s of world.fx.spears) {
-    if (!s.active) continue;
-    const spr = props.icons.spear;
-    ctx.drawImage(spr, Math.round(s.x - camX) - 12, Math.round(s.y) - 12, 24, 24);
-  }
-  for (const s of world.fx.swings) {
-    if (!s.active) continue;
-    const t = s.t / s.maxT;
-    ctx.strokeStyle = `rgba(255,255,255,${1 - t})`;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(Math.round(s.x - camX), Math.round(s.y), 18 + t * 14, s.dir >= 0 ? -1.2 : Math.PI - 1.2, s.dir >= 0 ? 1.2 : Math.PI + 1.2);
-    ctx.stroke();
-  }
-  for (const p of world.fx.particles) {
-    if (!p.active) continue;
-    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
-    ctx.fillStyle = p.color;
-    ctx.fillRect(Math.round(p.x - camX), Math.round(p.y), p.size, p.size);
-  }
-  ctx.globalAlpha = 1;
-  for (const f of world.fx.floaters) {
-    if (!f.active) continue;
-    ctx.globalAlpha = Math.max(0, Math.min(1, f.life / (f.maxLife * 0.5)));
-    ctx.font = `bold ${f.size}px monospace`;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#241a12';
-    ctx.fillText(f.text, Math.round(f.x - camX) + 1, Math.round(f.y) + 1);
-    ctx.fillStyle = f.color;
-    ctx.fillText(f.text, Math.round(f.x - camX), Math.round(f.y));
-  }
-  ctx.globalAlpha = 1;
-  for (const l of world.fx.leaves) {
-    if (!l.active) continue;
-    ctx.fillStyle = l.color;
-    ctx.fillRect(Math.round(l.x - camX), Math.round(l.y), 3, 2);
-  }
-  for (const f of world.fx.fireflies) {
-    if (!f.active) continue;
-    const a = 0.4 + 0.6 * Math.abs(Math.sin(f.phase * 2));
-    ctx.globalAlpha = a;
-    ctx.fillStyle = '#d8f79a';
-    ctx.fillRect(Math.round(f.x - camX), Math.round(f.y), 2, 2);
-  }
-  ctx.globalAlpha = 1;
-}
+  // Hero: crisp 132px survivor with animated walk/swing/hurt frames, Axe / Axe II / Spear & Torch.
+  {
+    const flip = p.facing < 0;
+    const isHurt = p.hurtT > 0.32 || p.hp <= 0;
+    const isSwing = p.swingT > 0 && p.hp > 0;
+    let body = spr.idle;
+    if (isHurt) body = spr.hurt;
+    else if (isSwing) body = spr.swing;
+    else if (p.moving) body = Math.floor(p.walkPhase) % 2 === 0 ? spr.walkA : spr.walkB;
 
-function drawGatherBar(ctx, world, camX) {
-  // THE RING FIX (v5.1): the gather indicator is a small bar pinned to the
-  // base of the node being gathered, at ground level — never floating in the
-  // sky above the tree.
-  const p = world.player;
-  const n = p.gatherNode;
-  if (!n || !p.gatherNeedT) return;
-  const frac = Math.min(1, p.gatherT / p.gatherNeedT);
-  const w = 26;
-  const x = Math.round(n.x - camX - w / 2);
-  const y = CONFIG.groundY + 4;
-  ctx.fillStyle = '#241a12';
-  ctx.fillRect(x - 1, y - 1, w + 2, 5);
-  ctx.fillStyle = '#3e3a34';
-  ctx.fillRect(x, y, w, 3);
-  ctx.fillStyle = '#ffd23e';
-  ctx.fillRect(x, y, Math.round(w * frac), 3);
-}
+    const bob = p.hp <= 0 ? 0 : p.moving
+      ? -Math.round(Math.abs(Math.sin(p.walkPhase)) * 2)
+      : Math.round(Math.sin(world.time * 2.4) * 0.8);
+    const px = Math.round(p.x - camX);
+    const dx = px - Math.round(body.w / 2);
+    const dy = GROUND - body.h + 2 + bob;
 
-function drawThreatArrows(ctx, world, camX) {
-  const counts = { left: 0, right: 0 };
-  const threats = [];
-  for (const w of world.wolves) if (w.active) threats.push(w);
-  if (world.bear.active) threats.push(world.bear);
-  for (const t of threats) {
-    if (t.x < camX - 10) counts.left++;
-    else if (t.x > camX + CONFIG.viewWidth + 10) counts.right++;
-  }
-  ctx.fillStyle = '#ff3b30';
-  ctx.font = 'bold 11px monospace';
-  ctx.textAlign = 'center';
-  if (counts.left > 0) {
-    ctx.beginPath();
-    ctx.moveTo(10, 150); ctx.lineTo(22, 142); ctx.lineTo(22, 158); ctx.closePath();
-    ctx.fill();
-    ctx.fillText(counts.left > 1 ? `x${counts.left}` : 'WOLF', 16, 172);
-  }
-  if (counts.right > 0) {
-    ctx.beginPath();
-    ctx.moveTo(630, 150); ctx.lineTo(618, 142); ctx.lineTo(618, 158); ctx.closePath();
-    ctx.fill();
-    ctx.fillText(counts.right > 1 ? `x${counts.right}` : 'WOLF', 624, 172);
-  }
-}
+    drawGroundShadow(ctx, px, 38, 7, 0.5);
+    drawSprite(ctx, body, dx, dy, flip);
+    drawRimLight(ctx, body, dx, dy, flip, computeFireRim(world, p.x));
 
-function drawNightAndWeather(ctx, world, camX, props) {
-  const dark = darkness(world);
-  if (dark > 0) {
-    // 1) Darkness on its own canvas, holes punched out of IT only — the
-    // world underneath (flame, player, ground) is never erased.
-    darkCtx.clearRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-    darkCtx.globalCompositeOperation = 'source-over';
-    darkCtx.fillStyle = `rgba(6,8,26,${dark})`;
-    darkCtx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-    darkCtx.globalCompositeOperation = 'destination-out';
-    for (const f of world.fires) {
-      const r = fireFlicker(world, f.seed || 0) * 0.62;
-      const cx = f.x - camX;
-      const cy = CONFIG.groundY - 12;
-      const g = darkCtx.createRadialGradient(cx, cy, 4, cx, cy, r);
-      g.addColorStop(0, 'rgba(0,0,0,1)');
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      darkCtx.fillStyle = g;
-      darkCtx.fillRect(cx - r, cy - r, r * 2, r * 2);
-    }
-    const p = world.player;
-    if (p.torchLeft > 0) {
-      const cx = p.x - camX;
-      const cy = CONFIG.groundY - 34;
-      const g = darkCtx.createRadialGradient(cx, cy, 4, cx, cy, 70);
-      g.addColorStop(0, 'rgba(0,0,0,0.9)');
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      darkCtx.fillStyle = g;
-      darkCtx.fillRect(cx - 70, cy - 70, 140, 140);
-    }
-    ctx.drawImage(darkCanvas, 0, 0);
-    // 2) Warm additive glow, wider and stronger than before.
-    ctx.globalCompositeOperation = 'lighter';
-    for (const f of world.fires) {
-      const r = fireFlicker(world, f.seed || 0) * 0.7;
-      const cx = f.x - camX;
-      const cy = CONFIG.groundY - 12;
-      const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
-      g.addColorStop(0, 'rgba(255,154,26,0.45)');
-      g.addColorStop(1, 'rgba(255,154,26,0)');
-      ctx.fillStyle = g;
-      ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
-    }
-    ctx.globalCompositeOperation = 'source-over';
-    // 3) Re-draw the flames bright on top: the dark overlay dimmed them,
-    // and the hole alone only shows the ground behind — the flame itself
-    // must be painted after the dark.
-    if (props) {
-      const frame = Math.floor(world.time * 6) % 2 === 0 ? props.fireA : props.fireB;
-      for (const f of world.fires) {
-        const sx = Math.round(f.x - camX - frame.width / 2);
-        if (sx < -40 || sx > CONFIG.viewWidth + 40) continue;
-        drawSprite(ctx, frame, sx, CONFIG.groundY - frame.height + 2);
+    // Weapon / tool in hand (drawn at exact integer offset relative to hero).
+    const useAxe2 = p.axe2;
+    if (p.hp > 0) {
+      if (isSwing) {
+        if (p.spears > 0) {
+          const sp = spr.spearHeld;
+          const sx = flip ? dx - sp.w + 18 : dx + body.w - 18;
+          drawSprite(ctx, sp, sx, dy + 28, flip);
+        } else if (p.swingT > 0.14) {
+          const up = useAxe2 ? spr.armAxe2Up : spr.armAxeUp;
+          const ax = flip ? dx + 2 : dx + body.w - up.w - 2;
+          drawSprite(ctx, up, ax, dy + 8, flip);
+        } else {
+          const st = useAxe2 ? spr.armAxe2Strike : spr.armAxeStrike;
+          const ax = flip ? dx - st.w + 22 : dx + body.w - 22;
+          drawSprite(ctx, st, ax, dy + 26, flip);
+        }
+      } else if (p.spears > 0) {
+        const sp = spr.spearHeld;
+        const sx = flip ? dx - 6 : dx + body.w - sp.w + 6;
+        drawSprite(ctx, sp, sx, dy + 32, flip);
+      } else {
+        const axSpr = useAxe2 ? spr.axe2Idle : spr.axeIdle;
+        const ax = flip ? dx + 4 : dx + body.w - axSpr.w - 4;
+        drawSprite(ctx, axSpr, ax, dy + 32, flip);
+      }
+      // Lit torch held forward when active.
+      if (p.torchLeft > 0) {
+        const tx = flip ? dx - 2 : dx + body.w - spr.torchHeld.w + 2;
+        drawSprite(ctx, spr.torchHeld, tx, dy + 22, flip);
       }
     }
-    for (const w of world.wolves) {
-      if (!w.active) continue;
-      const ex = Math.round(w.x - camX) + (w.facing >= 0 ? 10 : -10);
-      ctx.fillStyle = w.kind === 'prowler' ? '#ff3b30' : '#ffd23e';
-      ctx.fillRect(ex - 3, CONFIG.groundY - 22, 2, 2);
-      ctx.fillRect(ex + 1, CONFIG.groundY - 22, 2, 2);
-    }
-    if (world.bear.active) {
-      // Bear matrix faces right; flipped when facing right, so the head is
-      // on the facing side: +26 when facing left, -26 when facing right.
-      const ex = Math.round(world.bear.x - camX) + (world.bear.facing >= 0 ? -26 : 26);
-      ctx.fillStyle = '#ff9a1a';
-      ctx.fillRect(ex - 4, CONFIG.groundY - 34, 3, 3);
-      ctx.fillRect(ex + 2, CONFIG.groundY - 34, 3, 3);
-    }
+
+    if (p.flashT > 0) drawSprite(ctx, body, dx, dy, flip, 'flash', Math.min(0.88, p.flashT * 6));
   }
-  if (isRaining(world)) {
-    ctx.strokeStyle = 'rgba(174,194,224,0.75)';
-    ctx.lineWidth = 1;
+
+  // Flying spear projectiles.
+  for (const pr of world.projectiles) {
+    if (!pr.active || !isVisibleX(cam, pr.x, 60)) continue;
+    const flip = pr.vx < 0;
+    const sx = Math.round(pr.x - camX - spr.spearFly.w / 2);
+    const sy = Math.round(pr.y - spr.spearFly.h / 2);
+    // Motion streak behind spear.
+    ctx.fillStyle = 'rgba(255, 240, 180, 0.55)';
+    ctx.fillRect(flip ? sx + spr.spearFly.w : sx - 16, sy + 4, 16, 2);
+    drawSprite(ctx, spr.spearFly, sx, sy, flip);
+  }
+
+  // World-space particles, fire embers and slash arcs.
+  drawWorldEffects(ctx, world, cam);
+  ctx.restore();
+}
+
+// Big pulsing pixel-outlined "!" parry telegraph warning (drawn AFTER darkness so always crystal clear).
+function drawTelegraphs(ctx, world, cam) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const pulse = 1 + 0.18 * Math.sin(world.time * 20);
+  const drawWarn = (wx, topWorldY, isBoss) => {
+    const sx = worldToScreenX(cam, wx);
+    const sy = worldToScreenY(cam, topWorldY) - 24;
+    if (sx < 24 || sx > VIEW_W - 24) return;
+    const box = Math.round((isBoss ? 44 : 38) * pulse);
+    const bx = Math.round(sx - box / 2);
+    const by = Math.round(sy - box / 2);
+    // Chunky diamond/square warning badge with ember border.
+    ctx.fillStyle = '#140c08';
+    ctx.fillRect(bx - 3, by - 3, box + 6, box + 6);
+    ctx.fillStyle = '#ff3a2a';
+    ctx.fillRect(bx, by, box, box);
+    ctx.fillStyle = '#ffc94a';
+    ctx.fillRect(bx, by, box, 4);
+    ctx.font = `900 ${Math.round((isBoss ? 34 : 30) * pulse)}px ${FONT}`;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#140c08';
+    ctx.strokeText('!', sx, sy + 2);
+    ctx.fillStyle = '#fff8dc';
+    ctx.fillText('!', sx, sy + 2);
+  };
+
+  for (const w of world.wolves) {
+    if (!w.active || w.state !== 'telegraph') continue;
+    const h = getWolfSprite(w, S).h;
+    drawWarn(w.x, GROUND - h, w.kind === 'alpha');
+  }
+  if (world.bear.active && world.bear.state === 'telegraph') {
+    const h = getBearSprite(world.bear, S).h;
+    drawWarn(world.bear.x, GROUND - h, true);
+  }
+  ctx.restore();
+}
+
+// Chunky pixel-styled off-screen threat arrows on screen edges.
+function drawOffscreenArrows(ctx, world, cam) {
+  const drawArrow = (x, y, dir, color, label) => {
+    ctx.save();
+    ctx.fillStyle = '#140c08';
     ctx.beginPath();
-    for (const r of world.fx.rain) {
-      if (!r.active) continue;
-      const x = r.x - camX;
-      const len = r.layer === 0 ? 10 : 16;
-      ctx.moveTo(x, r.y);
-      ctx.lineTo(x - 3, r.y + len);
+    if (dir > 0) { ctx.moveTo(x - 4, y - 16); ctx.lineTo(x + 22, y); ctx.lineTo(x - 4, y + 16); }
+    else { ctx.moveTo(x + 4, y - 16); ctx.lineTo(x - 22, y); ctx.lineTo(x + 4, y + 16); }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    if (dir > 0) { ctx.moveTo(x, y - 11); ctx.lineTo(x + 17, y); ctx.lineTo(x, y + 11); }
+    else { ctx.moveTo(x, y - 11); ctx.lineTo(x - 17, y); ctx.lineTo(x, y + 11); }
+    ctx.closePath();
+    ctx.fill();
+    if (label) {
+      ctx.font = `900 13px ${FONT}`;
+      ctx.textAlign = dir > 0 ? 'right' : 'left';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#140c08';
+      const lx = dir > 0 ? x - 8 : x + 8;
+      ctx.strokeText(label, lx, y + 1);
+      ctx.fillStyle = '#fff4dc';
+      ctx.fillText(label, lx, y + 1);
     }
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(174,194,224,0.55)';
-    for (const s of world.fx.splashes) {
-      if (!s.active) continue;
-      const x = s.x - camX;
-      ctx.fillRect(Math.round(x) - 3, CONFIG.groundY + 26, 6, 1);
-    }
-    ctx.fillStyle = 'rgba(200,210,230,0.10)';
-    ctx.fillRect(0, 180, CONFIG.viewWidth, 26);
-    ctx.fillRect(0, 240, CONFIG.viewWidth, 18);
+    ctx.restore();
+  };
+
+  let leftWolves = 0;
+  let rightWolves = 0;
+  for (const w of world.wolves) {
+    if (!w.active) continue;
+    const sx = worldToScreenX(cam, w.x);
+    if (sx < -36) leftWolves++;
+    else if (sx > VIEW_W + 36) rightWolves++;
   }
-  if (world.lightningT > 0) {
-    ctx.fillStyle = `rgba(255,255,240,${Math.min(0.55, world.lightningT * 4)})`;
-    ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
-  }
-  const p = world.player;
-  if (p.hp < 30 && world.state === 'playing') {
-    const pulse = 0.22 + 0.12 * Math.sin(world.time * 5);
-    const g = ctx.createRadialGradient(320, 180, 120, 320, 180, 340);
-    g.addColorStop(0, 'rgba(120,0,0,0)');
-    g.addColorStop(1, `rgba(120,0,0,${pulse})`);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, CONFIG.viewWidth, CONFIG.viewHeight);
+  if (leftWolves > 0) drawArrow(30, 440, -1, '#ff4e42', leftWolves > 1 ? `×${leftWolves}` : 'WOLF');
+  if (rightWolves > 0) drawArrow(VIEW_W - 30, 440, 1, '#ff4e42', rightWolves > 1 ? `×${rightWolves}` : 'WOLF');
+
+  if (world.bear.active) {
+    const sx = worldToScreenX(cam, world.bear.x);
+    if (sx < -46) drawArrow(30, 392, -1, '#ff9a1a', 'BEAR');
+    else if (sx > VIEW_W + 46) drawArrow(VIEW_W - 30, 392, 1, '#ff9a1a', 'BEAR');
   }
 }
 
-// Main entry: draw the whole world, then upscale to the display canvas.
-export function renderFrame(displayCtx, world, cam, art, hud, dpr) {
-  const ctx = worldCtx;
-  const shake = shakeOffset(cam);
-  const camX = cam.x + shake.x;
-  drawSky(ctx, world);
-  drawSunMoon(ctx, world);
-  drawParallax(ctx, camX, world);
-  drawGround(ctx, camX);
-  drawNodes(ctx, world, art.props, camX);
-  drawStructures(ctx, world, art.props, camX);
-  drawPlayer(ctx, world, art.chars, camX);
-  for (const w of world.wolves) if (w.active) drawWolf(ctx, world, w, art.chars, camX);
-  drawBear(ctx, world, art.chars, camX);
-  drawEffects(ctx, world, art.props, camX);
-  drawGatherBar(ctx, world, camX);
-  drawThreatArrows(ctx, world, camX);
-  drawNightAndWeather(ctx, world, camX, art.props);
-
-  // Upscale 2x (integer) to the display canvas; DPR multiplies the backing.
-  const dw = CONFIG.displayWidth * dpr;
-  const dh = CONFIG.displayHeight * dpr;
-  displayCtx.imageSmoothingEnabled = false;
-  displayCtx.clearRect(0, 0, dw, dh);
-  displayCtx.drawImage(worldCanvas, 0, 0, dw, dh);
-
-  // Pickup popups fly to the HUD inventory slot (screen space).
-  if (hud) {
-    for (const pk of world.fx.pickups) {
-      if (!pk.active) continue;
-      const target = hud.slotScreenPos(pk.key, dpr);
-      if (!target) continue;
-      const sx = (pk.sx - camX) * CONFIG.zoom * dpr;
-      const sy = pk.sy * CONFIG.zoom * dpr;
-      const t = pk.t;
-      const x = sx + (target.x - sx) * t;
-      const y = sy + (target.y - sy) * t - Math.sin(t * Math.PI) * 30 * dpr;
-      const icon = art.props.iconSprites[pk.key];
-      if (icon) displayCtx.drawImage(icon, Math.round(x) - 12 * dpr, Math.round(y) - 12 * dpr, 24 * dpr, 24 * dpr);
-    }
-  }
-}
-
-export function getWorldCanvas() {
-  return worldCanvas;
+export function renderFrame(ctx, world, cam) {
+  ctx.imageSmoothingEnabled = false;
+  drawSkyAndAtmosphere(ctx, world, cam);
+  drawWorldLayer(ctx, world, cam);
+  drawDarknessAndFirelight(ctx, world, cam);
+  drawNightEmissives(ctx, world, cam, S, getWolfSprite, getBearSprite);
+  drawWeather(ctx, world, cam);
+  drawTelegraphs(ctx, world, cam);
+  drawOffscreenArrows(ctx, world, cam);
+  drawScreenEffects(ctx, world, cam, S.icons, getInventorySlotCenters());
+  updateHud(world, cam);
 }

@@ -1,12 +1,11 @@
-// Unified input manager: semantic keyboard actions, HUD click triggers and
-// mouse state, without page scrolling. One job: raw events in, actions out.
+// Unified input manager: semantic keyboard actions, HUD click triggers and mouse state without page scrolling.
 export const KEYMAP = {
   KeyA: 'left', ArrowLeft: 'left',
   KeyD: 'right', ArrowRight: 'right',
   KeyE: 'gather',
   Space: 'swing',
   KeyB: 'fire', KeyQ: 'wall', KeyR: 'trap', KeyT: 'torch',
-  KeyC: 'roast', KeyK: 'cook', KeyU: 'axe2', KeyS: 'shelter', KeyX: 'eatBerry',
+  KeyC: 'roast', KeyK: 'cook', KeyU: 'axe2', KeyS: 'shelter',
   KeyF: 'bandage', KeyV: 'spear', KeyH: 'herb',
   KeyP: 'pause', Escape: 'pause',
   KeyM: 'mute', Enter: 'start',

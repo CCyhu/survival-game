@@ -1,44 +1,64 @@
-// 2x integer-zoom camera: a 640x360 world viewport shown at 1280x720.
-// Look-ahead follows the player's facing direction; shake is whole world
-// pixels so the pixel grid never smears (codeart2d / web-gamedev rules).
+// Zoomed world camera: integer-friendly zoom, smooth look-ahead, bounds clamping, shake and coordinate transforms.
 import { CONFIG } from './config.js';
 
-export function createCamera() {
-  return { x: 0, shakeT: 0, shakeMag: 0, lockedX: null };
-}
-
-export function snapCamera(cam, player, shotCamX) {
-  if (shotCamX !== null && shotCamX !== undefined) {
-    cam.x = shotCamX;
-    cam.lockedX = shotCamX;
-    return;
-  }
-  cam.x = clampCam(player.x - CONFIG.viewWidth / 2 + player.facing * CONFIG.lookAhead);
-}
-
-export function clampCam(x) {
-  return Math.max(0, Math.min(CONFIG.worldWidth - CONFIG.viewWidth, Math.round(x)));
-}
-
-export function updateCamera(cam, player, dt) {
-  if (cam.lockedX !== null) { cam.x = cam.lockedX; return; }
-  const target = clampCam(player.x - CONFIG.viewWidth / 2 + player.facing * CONFIG.lookAhead);
-  const k = 1 - Math.exp(-CONFIG.cameraSmooth * dt);
-  cam.x = Math.round(cam.x + (target - cam.x) * k);
-  if (cam.shakeT > 0) cam.shakeT -= dt;
-}
-
-export function shakeCamera(cam, mag, dur) {
-  cam.shakeMag = Math.max(cam.shakeMag, mag);
-  cam.shakeT = Math.max(cam.shakeT, dur);
-}
-
-// Integer shake offset for this frame (whole pixels only).
-export function shakeOffset(cam) {
-  if (cam.shakeT <= 0) return { x: 0, y: 0 };
-  const m = cam.shakeMag * (cam.shakeT / 0.25);
+export function createCamera(cfg = CONFIG) {
+  const zoom = cfg.zoom;
   return {
-    x: Math.round((Math.random() * 2 - 1) * m),
-    y: Math.round((Math.random() * 2 - 1) * m * 0.6),
+    x: 0,
+    zoom,
+    viewWorldW: cfg.viewW / zoom,
+    viewWorldH: cfg.viewH / zoom,
+    groundY: cfg.groundY,
+    shakeX: 0,
+    shakeY: 0,
+    lockedX: null,
   };
+}
+
+export function clampCameraX(cam, x, cfg = CONFIG) {
+  return Math.max(0, Math.min(cfg.worldWidth - cam.viewWorldW, x));
+}
+
+export function targetCameraX(cam, player, cfg = CONFIG) {
+  if (cam.lockedX !== null) return clampCameraX(cam, cam.lockedX, cfg);
+  return clampCameraX(
+    cam,
+    player.x - cam.viewWorldW / 2 + player.facing * cfg.lookAhead,
+    cfg,
+  );
+}
+
+// Instant camera placement (used on boot, restart, and deterministic ?shot= staging).
+export function snapCamera(cam, player, cfg = CONFIG, overrideX = null) {
+  cam.lockedX = overrideX;
+  cam.x = targetCameraX(cam, player, cfg);
+  cam.shakeX = 0;
+  cam.shakeY = 0;
+}
+
+export function updateCamera(cam, player, world, cfg, dt) {
+  const target = targetCameraX(cam, player, cfg);
+  const k = 1 - Math.exp(-cfg.camFollow * dt);
+  cam.x += (target - cam.x) * k;
+  if (world.shake > 0.35) {
+    // Integer screen-pixel shake so sprites never land on sub-pixels.
+    cam.shakeX = Math.round((Math.random() - 0.5) * world.shake * 2);
+    cam.shakeY = Math.round((Math.random() - 0.5) * world.shake * 1.4);
+  } else {
+    cam.shakeX = 0;
+    cam.shakeY = 0;
+  }
+}
+
+export function worldToScreenX(cam, wx) {
+  return Math.round((wx - Math.round(cam.x)) * cam.zoom) + cam.shakeX;
+}
+
+export function worldToScreenY(cam, wy) {
+  return Math.round(wy * cam.zoom) + cam.shakeY;
+}
+
+export function isVisibleX(cam, wx, margin = 120) {
+  const sx = wx - cam.x;
+  return sx > -margin && sx < cam.viewWorldW + margin;
 }

@@ -1,268 +1,436 @@
-// Code-drawn pixel characters: survivor, three wolves, bear.
-// Every sprite is a palette-index string matrix (game-assets + codeart2d rules:
-// silhouette first, 1-cell dark outline, top-left light, eyes tell the story,
-// walk cycles with planted feet and alternating legs, never rotated).
-// All matrices face RIGHT; the renderer flips them for left-facing movement.
-// '.' is transparent and is never painted (see pixelart.js).
-import { bakeSprite, bakeFlash } from './pixelart.js';
+// Character sprites: hand-authored pixel matrices for the hero, three wolf breeds and the bear (+ animation frames).
+// Matrices hold interior colours only; pixelart.js adds the 1-cell dark outline.
+// Light comes from the top-left: lighter tones on the upper/left planes, shade bottom/right.
+import { makeSprite } from './pixelart.js';
 
-// Replace rows [from, from+rows.length) of a matrix with new rows.
-function replaceRows(base, from, rows) {
-  const out = base.slice();
-  rows.forEach((r, i) => { out[from + i] = r; });
-  return out;
+// ---------------------------------------------------------------------------
+// Hero — 24x30 interior (26x32 baked), facing right. Messy brown hair, ember
+// scarf whose tail streams behind, green field jacket, canvas backpack.
+// ---------------------------------------------------------------------------
+const HERO_HEAD = [
+  '........................',
+  '.........yyhhh..........',
+  '.......hhyyyhhhh........',
+  '......hhyyhhhhhhhh......',
+  '.....hhyhhhhhhhhhhh.....',
+  '.....Hhhhhhhhhhhhhhh....',
+  '.....HHhhhhzsssssshh....',
+  '.....HHhhhSzsssswes.....',
+  '.....HHHhSSssssseess....',
+  '......HHhhSsssssssss....',
+  '......HHHSSsssssSss.....',
+  '.......HHHSSsssss.......',
+];
+const HERO_TORSO_ARM = [
+  '..RRrr...rrrrfrrr.......',
+  '...RRrkkkrrrrrrRR.......',
+  '....kkkkkgllglllgG......',
+  '....kkqqkgllgllgggG.....',
+  '....kqqqkgllgGlgggG.....',
+  '....kqqqkglggGggggG.....',
+  '....kqqqtttttYtGggG.....',
+  '....kqqqkgggggGgggG.....',
+  '....qqqqqgggggGSssS.....',
+  '.....qqq.gggggGSsss.....',
+];
+// Torso without the front arm (the arm is part of the swing overlays).
+const HERO_TORSO_BARE = [
+  '..RRrr...rrrrfrrr.......',
+  '...RRrkkkrrrrrrRR.......',
+  '....kkkkkgllglllgG......',
+  '....kkqqkgllgllgggG.....',
+  '....kqqqkgllglgggGG.....',
+  '....kqqqkglgggggGG......',
+  '....kqqqtttttYttG.......',
+  '....kqqqkgggggggG.......',
+  '....qqqqqggggggGG.......',
+  '.....qqq.ggggggG........',
+];
+const LEGS_STAND = [
+  '.........ppppppP........',
+  '.........PPPpppp........',
+  '.........PPP.ppp........',
+  '.........PPP.ppp........',
+  '.........PPP.ppP........',
+  '.........PPP.ppP........',
+  '.........BBB.bbb........',
+  '........BBBB.bbbbb......',
+  '........BBBB.bbbbb......',
+];
+const LEGS_WALK_A = [
+  '.........ppppppP........',
+  '........PPPPpppp........',
+  '.......PPP....ppp.......',
+  '......PPP.....ppp.......',
+  '......PPP......ppP......',
+  '.....PPP.......ppP......',
+  '.....BBB.......bbb......',
+  '....BBBB.......bbbbb....',
+  '....BBB........bbbbb....',
+];
+const LEGS_WALK_B = [
+  '.........ppppppP........',
+  '.........pppPPPP........',
+  '.........ppp.PPP........',
+  '.........ppp..PPP.......',
+  '.........ppP...PPP......',
+  '.........ppP...BBB......',
+  '.........bbb...BBBB.....',
+  '.........bbbbb..........',
+  '.........bbbbb..........',
+];
+const HURT_FACE = [
+  '........................',
+  '.........yyhhh..........',
+  '.......hhyyyhhhh........',
+  '......hhyyhhhhhhhh......',
+  '.....hhyhhhhhhhhhhh.....',
+  '.....Hhhhhhhhhhhhhhh....',
+  '.....HHhhhhzsssssshh....',
+  '.....HHhhhSzsssseess....',
+  '.....HHHhSSssssssssss...',
+  '......HHhhSsssssseSs....',
+  '......HHHSSssssseSs.....',
+  '.......HHHSSsssss.......',
+];
+
+// Axe overlays (separate so the swing reads as a big arc). Origins are
+// relative to the hero's top-left cell.
+const AXE_IDLE = [ // hanging from the front hand, blade forward
+  '...mm.',
+  '..mmMm',
+  'ddmmM.',
+  'd.MM..',
+  'd.....',
+  'd.....',
+  'D.....',
+];
+const ARM_AXE_UP = [ // wind-up: arm raised, axe high over the head
+  '.....mmm..',
+  '....mmmMm.',
+  '....mmMMm.',
+  '..dddMM...',
+  '.dd.......',
+  'dd........',
+  'gg........',
+  'gg........',
+  'Gg........',
+  'sG........',
+];
+const ARM_AXE_STRIKE = [ // follow-through: arm forward, bright steel blade biting down
+  'gggGsddddddmm.',
+  'GGGGSs....mmmm',
+  '..........mmMm',
+  '..........mMMm',
+  '...........MM.',
+];
+// Axe II: broader steel blade with gold collar so the upgrade shows in-hand.
+const AXE2_IDLE = [
+  '..mmm.',
+  '.mmmMm',
+  'ddYmMM',
+  'd.YMM.',
+  'd.....',
+  'd.....',
+  'D.....',
+];
+const ARM_AXE2_UP = [
+  '....mmmm..',
+  '...mmmmMm.',
+  '...mmYMMm.',
+  '..dddYMM..',
+  '.dd.......',
+  'dd........',
+  'gg........',
+  'gg........',
+  'Gg........',
+  'sG........',
+];
+const ARM_AXE2_STRIKE = [
+  'gggGsddddddYm.',
+  'GGGGSs....mmmm',
+  '..........mMMm',
+  '..........mMMm',
+  '...........MM.',
+];
+const SPEAR_HELD = [
+  'dddddddddddddmm',
+  'DDDDDDDDDDDDDmmm',
+  '.............mm',
+];
+const SPEAR_FLY = [
+  '.............mm.',
+  'dddddddddddddmmm',
+  'DDDDDDDDDDDDDmm.',
+];
+
+const rowsOf = (...parts) => parts.flat();
+
+export function heroFrames() {
+  return {
+    idle: makeSprite(rowsOf(HERO_HEAD, HERO_TORSO_ARM, LEGS_STAND)),
+    walkA: makeSprite(rowsOf(HERO_HEAD, HERO_TORSO_ARM, LEGS_WALK_A)),
+    walkB: makeSprite(rowsOf(HERO_HEAD, HERO_TORSO_ARM, LEGS_WALK_B)),
+    swing: makeSprite(rowsOf(HERO_HEAD, HERO_TORSO_BARE, LEGS_WALK_A)),
+    hurt: makeSprite(rowsOf(HURT_FACE, HERO_TORSO_ARM, LEGS_STAND)),
+    axeIdle: makeSprite(AXE_IDLE),
+    armAxeUp: makeSprite(ARM_AXE_UP),
+    armAxeStrike: makeSprite(ARM_AXE_STRIKE),
+    axe2Idle: makeSprite(AXE2_IDLE),
+    armAxe2Up: makeSprite(ARM_AXE2_UP),
+    armAxe2Strike: makeSprite(ARM_AXE2_STRIKE),
+    spearHeld: makeSprite(SPEAR_HELD),
+    spearFly: makeSprite(SPEAR_FLY),
+  };
 }
 
-// ---------------------------------------------------------------- survivor
-// 30 x 38 cells, 2 world px per cell -> 60 x 76 world px, ~152 px on screen.
-// Backpack rides on the back (left, green with a bedroll), the axe is held
-// in the front hand with its head forward of the chest — never a dark bar
-// across the torso. All matrices face RIGHT; the renderer flips them.
-export const SURVIVOR_IDLE = [
-  '..........HHHHHHHH............',
-  '.........HHHHHHHHHH...........',
-  '.........HHHHHHHHHH...........',
-  '.........HHhhhhHHHH...........',
-  '.........HHSSSSSSHH...........',
-  '.........HSSSSSSSSSH..........',
-  '.........HSSKSSKSSSH..........',
-  '.........HSSSSSSSSsH..........',
-  '..........SSSSSSSSS...........',
-  '..........SSSSSSSSS...........',
-  '..........RRRRRRRR............',
-  '......gGGGJJJJJJJJJJJ.........',
-  '.....GGGGGJJJJJJJJJJJAA.......',
-  '.....GGGGGJJJJJJJJJJJAAAA.....',
-  '.....GGGGGJJLLJJJJJJJAAAa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '......GGGJJJJJJJJJJJ...aa.....',
-  '.......JJJJJJJJJJJ...aa.......',
-  '........JJJJJJJJJJJ...aa......',
-  '........JJJJJJJJJJJ...aa......',
-  '.........PPPPPPPPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '........BBBBB..BBBBB..........',
-  '........BBBBB..BBBBB..........',
-  '.......BBBBBB..BBBBBB.........',
-  '.......BBBBBB..BBBBBB.........',
-  '..............................',
+// ---------------------------------------------------------------------------
+// Wolves — facing right. Timber: warm grey, cream belly, 32x18.
+// Prowler: lean charcoal-blue, low head, long legs, red eyes, 30x17.
+// Alpha: big silver-white with a red scar, mane ridge, 38x22.
+// Frames: runA (stretched), runB (gathered), lunge (airborne, jaws open).
+// ---------------------------------------------------------------------------
+// Shared wolf bodies (rows 0-13) + per-frame legs. Built from one template
+// and recoloured per breed so the three read as one family, then the
+// silhouettes are pushed apart: prowler lean and low, alpha big with a mane.
+const TIMBER_BODY = [
+  '..........................a..a....',
+  '.........................aAaaAa...',
+  '........................aaaaaaaa..',
+  '.......................aaaaaaaaaa.',
+  '......................aaaaaaQaaaaa',
+  '............aaaaaaaaaaaaaaaaaaaaaK',
+  'AA.......aaaaaaaaaaaaaaaaaaaaacccc',
+  'AaA....aaaaaaaaaaaaaaaaaaaaacccc..',
+  '.AaaA.aaaaaaaaaaaaaaaaaaaaacc.....',
+  '..AaaaaaaaaaaaaaaaaaaaaaaaccA.....',
+  '...AAaaaaaaaaaaaaaaaaaaaaccc......',
+  '.....AaaaaaaaaaaaaaaaaaaccccA.....',
+  '......AaaaaaaaaaaaaaaaacccccA.....',
+  '.......aaaaAAAAAAAAcccccccA.......',
+];
+const TIMBER_LEGS_A = [
+  '.......aaaA........Accaa..........',
+  '......aaaA..........Aaaaa.........',
+  '.....aaaA.............Aaaa........',
+  '....aaaA...............Aaaa.......',
+  '...aaaA.................Aaaa......',
+  '..AAAA...................AAAA.....',
+];
+const TIMBER_LEGS_B = [
+  '.......aaaA.......Aaaaa...........',
+  '........aaaA.....aaaaA............',
+  '.........aaaA...aaaA..............',
+  '........aaaA....aaaA..............',
+  '........aaaA....aaaA..............',
+  '.......AAAA....AAAA...............',
+];
+const TIMBER_LUNGE = [
+  '...........................a..a.....',
+  '..........................aAaaAa....',
+  '.........................aaaaaaaa...',
+  'AA......................aaaaaaQaaaa.',
+  'AaAA.........aaaaaaaaaaaaaaaaaaaaaaK',
+  '.AaaaA...aaaaaaaaaaaaaaaaaaaaaaWWWW.',
+  '..AAaaaaaaaaaaaaaaaaaaaaaaaaaaX.....',
+  '....AAaaaaaaaaaaaaaaaaaaaaaaccWWWWK.',
+  '......Aaaaaaaaaaaaaaaaaaaaacccccc...',
+  '.......AaaaaaaaaaaaaaaaaaacccccA....',
+  '......aaaaAAAAAAAAAccccccccAaaa.....',
+  '....aaaaA.................AAaaaa....',
+  '..aaaaA......................AAaaa..',
+  'AAAAA..........................AAAA.',
 ];
 
-// Walk cycle: same head/torso, alternating planted legs (codeart2d rule:
-// near and far legs keep clear value contrast, arms stay visible).
-// Legs live in rows 23..37 (15 rows).
-const WALK_LEGS_A = [
-  '.........PPPPPPPPPP...........',
-  '.........PPPP..PPPP...........',
-  '..........PPPP.PPPP...........',
-  '..........PPPP.PPPP...........',
-  '..........PPPP..PPPP..........',
-  '.........PPPP....PPPP.........',
-  '.........PPPP....PPPP.........',
-  '........PPPP......PPPP........',
-  '........PPPP......PPPP........',
-  '........PPPP......PPPP........',
-  '.......BBBBB......BBBBB.......',
-  '.......BBBBB......BBBBB.......',
-  '......BBBBBB......BBBBBB......',
-  '......BBBBBB......BBBBBB......',
-  '..............................',
+const PROWLER_BODY = [
+  '.............................n..n.',
+  '............................nNnnNn',
+  '...........................nnnnnnn',
+  'NN..........nnnnnnnnnnnnnnnnnnXnnnn',
+  '.NNn....nnnnnnnnnnnnnnnnnnnnnnnnnnK',
+  '...NNnnnnnnnnnnnnnnnnnnnnnnnnvvvv..',
+  '.....NnnnnnnnnnnnnnnnnnnnnnNvv.....',
+  '......NnnnnnnnnnnnnnnnnnnnvvN......',
+  '.......nnnNNNNNNNNvvvvvvvN.........',
 ];
-const WALK_LEGS_B = [
-  '.........PPPPPPPPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '..........PPPP.PPPP...........',
-  '..........PPPP.PPPP...........',
-  '..........PPPP..PPPP..........',
-  '.........PPPP....PPPP.........',
-  '.........PPPP....PPPP.........',
-  '........PPPP......PPPP........',
-  '........PPPP......PPPP........',
-  '.......BBBBB......BBBBB.......',
-  '.......BBBBB......BBBBB.......',
-  '......BBBBBB......BBBBBB......',
-  '......BBBBBB......BBBBBB......',
-  '..............................',
+const PROWLER_LEGS_A = [
+  '......nnN.........Nvnn.............',
+  '.....nnN...........Nnnn............',
+  '....nnN.............Nnnn...........',
+  '...nnN...............Nnnn..........',
+  '..nnN.................Nnnn.........',
+  '.nnN...................Nnnn........',
+  'NNN.....................NNN........',
 ];
-export const SURVIVOR_WALK_A = replaceRows(SURVIVOR_IDLE, 23, WALK_LEGS_A);
-export const SURVIVOR_WALK_B = replaceRows(SURVIVOR_IDLE, 23, WALK_LEGS_B);
-
-// Attack: full frame, axe raised overhead (head above the hairline, handle
-// running down the front hand) — never across the chest.
-export const SURVIVOR_ATTACK = [
-  '..........................AA..',
-  '.........................AAAA.',
-  '.........................AAAA.',
-  '..........HHHHHHHH.......AA...',
-  '.........HHHHHHHHHH......aa...',
-  '.........HHHHHHHHHH.....aa....',
-  '.........HHhhhhHHHH....aa.....',
-  '.........HHSSSSSSHH....aa.....',
-  '.........HSSSSSSSSSH...aa.....',
-  '.........HSSKSSKSSSH...aa.....',
-  '.........HSSSSSSSSsH...aa.....',
-  '......gGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJJJaa.....',
-  '.....GGGGGJJLLJJJJJJJJJaa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '.....GGGGGJJJJJJJJJJJ..aa.....',
-  '......GGGJJJJJJJJJJJ...aa.....',
-  '.......JJJJJJJJJJJ....aa......',
-  '........JJJJJJJJJJJ....aa.....',
-  '........JJJJJJJJJJJ....aa.....',
-  '.........PPPPPPPPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '.........PPPP..PPPP...........',
-  '........BBBBB..BBBBB..........',
-  '........BBBBB..BBBBB..........',
-  '.......BBBBBB..BBBBBB.........',
-  '.......BBBBBB..BBBBBB.........',
-  '..............................',
+const PROWLER_LEGS_B = [
+  '.......nnN.......Nnnn..............',
+  '........nnN.....nnnN...............',
+  '.........nnN...nnN.................',
+  '.........nnN...nnN.................',
+  '........nnN....nnN.................',
+  '........nnN....nnN.................',
+  '.......NNN....NNN..................',
+];
+const PROWLER_LUNGE = [
+  '.............................n..n..',
+  'NN..........................nNnnNn.',
+  '.NNn.......................nnnnnnnn',
+  '...NNnnnnnnnnnnnnnnnnnnnnnnnnnXnnnK',
+  '.....NNnnnnnnnnnnnnnnnnnnnnnnnnWWW.',
+  '.......NnnnnnnnnnnnnnnnnnnnnnX.....',
+  '........NnnnnnnnnnnnnnnnnnnvvvWWWK.',
+  '.....nnnnnNNNNNNNNvvvvvvvNnnn......',
+  '...nnnN..................NNnnn.....',
+  '.nnnN.......................NNnnn..',
+  'NNN............................NNN.',
 ];
 
-// Hurt: eyes squeezed shut, mouth open (render also flashes white + shakes).
-const SURVIVOR_HURT = replaceRows(SURVIVOR_IDLE, 6, [
-  '.........HSSKKKKSSSH........',
-  '.........HSSSSSSSSsH........',
-  '..........SSSSKKSSS.........',
-]);
-
-// ---------------------------------------------------------------- wolves
-// 28 x 14 cells. Timber: warm grey. Prowler: same silhouette, charcoal-blue
-// with red eyes (palette swap). Alpha: bigger, white mane, scar over the eye.
-export const WOLF_TIMBER = [
-  '......KK....................',
-  '.....KKWK...................',
-  '....KWWWWK..................',
-  '...KWWWWWWK.................',
-  '...KWWWEWWK.................',
-  '..KWWWWWWWWK...........KK...',
-  '.KNNKWWWWWWK...........KKK..',
-  '.KWWWWWWWWWWWWWWWWWWWWK.KK..',
-  'KWWWWWWWWWWWWWWWWWWWWWWK....',
-  '.WWWWWWWWWWWWWWWWWWWWWWWK...',
-  '.wwwwWWWWWWWWWWWWWWWWWWKK...',
-  '...ww...ww......ww...ww.....',
-  '...ww...ww......ww...ww.....',
-  '...KK...KK......KK...KK.....',
+const ALPHA_BODY = [
+  '..............................I...I.....',
+  '...........................I.IiI.IiI....',
+  '.....................I.I.IiIiiiiiiii....',
+  '...................IiIiIiiiiiiiiiiiii...',
+  '.................Iiiiiiiiiiiiiixxiiiii..',
+  '...............iiiiiiiiiiiiiiiiXxiiiiii.',
+  '.............iiiiiiiiiiiiiiiiiiiixiiiiiK',
+  'II.........iiiiiiiiiiiiiiiiiiiiiiiijjjj.',
+  'IiI......iiiiiiiiiiiiiiiiiiiiiiiijjjj...',
+  'IiiiI..iiiiiiiiiiiiiiiiiiiiiiiijjj......',
+  '.IiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjI......',
+  '..IIiiiiiiiiiiiiiiiiiiiiiiiiijjjj.......',
+  '....IiiiiiiiiiiiiiiiiiiiiiiijjjjjI......',
+  '......IiiiiiiiiiiiiiiiiiiiijjjjjjI......',
+  '.......IiiiiiiiiiiiiiiiiijjjjjjjI.......',
+  '........iiiiIIIIIIIIIIjjjjjjjjI.........',
 ];
-export const WOLF_PROWLER = WOLF_TIMBER.map((row) => row.replaceAll('W', 'V').replaceAll('w', 'v').replaceAll('E', 'e'));
-export const WOLF_ALPHA = [
-  '........KK........................',
-  '.......KKMK.......................',
-  '......KMMMMK......................',
-  '.....KMMMMMMK.....................',
-  '....KMMMMMMMK.....................',
-  '....KMMMEWMMK.....................',
-  '...KMMMMMMMMMK....................',
-  '..KMMMMMMMMMMMK..............KKK..',
-  '.KNNKMMMMMMMMMMK............KKKK..',
-  '.KMMMMMMMMMMMMMMMMMMMMMMMMMMK.KK..',
-  'KMMMMMMMMMMMMMMMMMMMMMMMMMMMMK....',
-  '.MMMMMMMMMMMMMMMMMMMMMMMMMMMMMK...',
-  '.mmmmMMMMMMMMMMMMMMMMMMMMMMMMKK...',
-  '...mm....mm........mm....mm......',
-  '...mm....mm........mm....mm......',
-  '...KK....KK........KK....KK......',
+const ALPHA_LEGS_A = [
+  '........iiiiI..........Ijjjii...........',
+  '.......iiiiI............Iiiiii..........',
+  '......iiiiI..............Iiiiii.........',
+  '.....iiiiI................Iiiiii........',
+  '....iiiiI..................Iiiiii.......',
+  '...IIIII....................IIIIII......',
+];
+const ALPHA_LEGS_B = [
+  '........iiiiI.........Iiiiii............',
+  '.........iiiiI.......iiiiiI.............',
+  '..........iiiiI....iiiiiI...............',
+  '.........iiiiI.....iiiiI................',
+  '.........iiiiI.....iiiiI................',
+  '........IIIII.....IIIIII................',
+];
+const ALPHA_LUNGE = [
+  '................................I...I....',
+  '.............................I.IiI.IiI...',
+  '.......................I.I.IiIiiiiiiii...',
+  'II...................IiIiIiiiiiiiiiiiiii.',
+  'IiII...............Iiiiiiiiiiiiiixxiiiii.',
+  '.IiiiI.........iiiiiiiiiiiiiiiiiiXxiiiiiK',
+  '..IIiiiI...iiiiiiiiiiiiiiiiiiiiiiixiiWWW.',
+  '....IIiiiiiiiiiiiiiiiiiiiiiiiiiiiiiX.....',
+  '......IIiiiiiiiiiiiiiiiiiiiiiiiiijjjWWWK.',
+  '........Iiiiiiiiiiiiiiiiiiiiiiijjjjjjj...',
+  '.........IiiiiiiiiiiiiiiiiiiijjjjjjjI....',
+  '........iiiiIIIIIIIIIIIjjjjjjjjjIiiii....',
+  '......iiiiI...................IIiiiii....',
+  '....iiiiI.......................IIiiiii..',
+  '..iiiiI............................IIiii.',
+  'IIIII..................................II',
 ];
 
-// ---------------------------------------------------------------- bear
-// 44 x 26 cells, ~176 px wide on screen. A real quadruped, facing right:
-// ears and snout on the head (right), shoulder hump over the front legs,
-// four separate legs with gaps, red eye. Swipe frame raises the front paw.
-export const BEAR_IDLE = [
-  '............................................',
-  '............................................',
-  '............................................',
-  '................................KK..KK......',
-  '................................KDDKKDDK....',
-  '..................KKKKK......KDDDDDDDDDK....',
-  '................KDDDDDDDK...KDDDDDDDDDDDK...',
-  '...............KDDDDDDDDDDK.KDDDDDDDDDDDDDK.',
-  '......KKKKKKKKDDDDDDDDDDDDDKDDDDDDDDDDDDDDDK',
-  '.....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK..',
-  '....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDeDDDDDNK',
-  '....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDNK',
-  '....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK',
-  '....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK..',
-  '.....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.',
-  '.....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK...',
-  '......KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.....',
-  '......KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KdddK...KdddK....KdddK...KdddK.......',
-  '.......KKKKK...KKKKK....KKKKK...KKKKK.......',
-  '............................................',
-
-];
-export const BEAR_SWIPE = replaceRows(BEAR_IDLE, 14, [
-  '.....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.',
-  '.....KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK...',
-  '......KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.....',
-  '......KDDDDDDDDDDDDDDDDDDDDDDDDDDDDDK.......',
-  '.......KdddK...KdddK....KdddK...KDDDK.......',
-  '.......KdddK...KdddK....KdddK...KDDDK.......',
-  '.......KdddK...KdddK....KdddK...............',
-  '.......KdddK...KdddK....KdddK...............',
-  '.......KdddK...KdddK....KdddK...............',
-  '.......KdddK...KdddK....KdddK...............',
-  '.......KKKKK...KKKKK....KKKKK...............',
-  '............................................',
-]);
-
-// Bake every character frame once; the renderer draws the baked canvases.
-export function bakeCharacters() {
+export function wolfFrames() {
   return {
-    survivor: {
-      idle: bakeSprite(SURVIVOR_IDLE),
-      walkA: bakeSprite(SURVIVOR_WALK_A),
-      walkB: bakeSprite(SURVIVOR_WALK_B),
-      attack: bakeSprite(SURVIVOR_ATTACK),
-      hurt: bakeSprite(SURVIVOR_HURT),
-      flash: bakeFlash(SURVIVOR_IDLE),
-    },
-    timber: {
-      run: bakeSprite(WOLF_TIMBER),
-      flash: bakeFlash(WOLF_TIMBER),
-    },
-    prowler: {
-      run: bakeSprite(WOLF_PROWLER),
-      flash: bakeFlash(WOLF_PROWLER),
-    },
-    alpha: {
-      run: bakeSprite(WOLF_ALPHA),
-      flash: bakeFlash(WOLF_ALPHA),
-    },
-    bear: {
-      idle: bakeSprite(BEAR_IDLE),
-      swipe: bakeSprite(BEAR_SWIPE),
-      flash: bakeFlash(BEAR_IDLE),
-    },
+    timberRunA: makeSprite(rowsOf(TIMBER_BODY, TIMBER_LEGS_A)),
+    timberRunB: makeSprite(rowsOf(TIMBER_BODY, TIMBER_LEGS_B)),
+    timberLunge: makeSprite(TIMBER_LUNGE),
+    prowlerRunA: makeSprite(rowsOf(PROWLER_BODY, PROWLER_LEGS_A)),
+    prowlerRunB: makeSprite(rowsOf(PROWLER_BODY, PROWLER_LEGS_B)),
+    prowlerLunge: makeSprite(PROWLER_LUNGE),
+    alphaRunA: makeSprite(rowsOf(ALPHA_BODY, ALPHA_LEGS_A)),
+    alphaRunB: makeSprite(rowsOf(ALPHA_BODY, ALPHA_LEGS_B)),
+    alphaLunge: makeSprite(ALPHA_LUNGE),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bear — 44x28 interior (46x30 baked), facing right. Massive shoulder hump,
+// round ears, pale snout, amber eye, deep barrel chest, clawed paws.
+// Frames: walkA, walkB, attack (roaring jaws + forward-sweeping clawed paw).
+// ---------------------------------------------------------------------------
+const BEAR_BODY = [
+  '.............oooooooo.......................',
+  '.........ooooouuuuuuuuooo.........oo..oo....',
+  '......ooouuuuuuuuuuuuuuuuuoo.....ouUoouUo...',
+  '....oouuuuuuuuuuuuuuuuuuuuuuoo..ouuuuuuuuo..',
+  '...ouuuuuuuuuuuuuuuuuuuuuuuuuuoouuuuuuZuuu..',
+  '..ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuOOO.',
+  '.ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuOOOOOK',
+  '.ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUOOOO.',
+  'ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUUUU...',
+  'UouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUU.....',
+  'UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUU......',
+  'UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuU.......',
+  '.UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuU........',
+  '.UUUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUU........',
+  '..UUUuuuuuuuuuuuuuuuuuuuuuuuuuuuuUU.........',
+  '...UUUuuuuuuuuUUUUUUUUUUuuuuuuuuUU..........',
+  '....UUUuuuuuuuUUUUUUUUUUuuuuuuuUU...........',
+];
+const BEAR_LEGS_A = [
+  '....UUuuuuUU..........UuuuuuuU..............',
+  '....UUuuuuU............Uuuuuuu..............',
+  '...UUuuuuU.............Uuuuuuuu.............',
+  '...UUuuuuU..............Uuuuuuu.............',
+  '..UUuuuuU...............Uuuuuuuu............',
+  '..UUuuuuU................Uuuuuuu............',
+  '..UUuuuuU................Uuuuuuuu...........',
+  '..UUuuuuuU...............UuuuuuuuU..........',
+  '..UUUUWUWU...............UUUUUWUWU..........',
+];
+const BEAR_LEGS_B = [
+  '.....UUuuuuU........UuuuuuuU................',
+  '......UuuuuU........UuuuuuU.................',
+  '......UuuuuU.......UuuuuuuU.................',
+  '.......UuuuuU......UuuuuuU..................',
+  '.......UuuuuU.....UuuuuuuU..................',
+  '.......UuuuuU.....UuuuuuU...................',
+  '.......UuuuuU.....UuuuuuU...................',
+  '.......UuuuuuuU...UuuuuuuuU.................',
+  '.......UUUUWUWU...UUUUUWUWU.................',
+];
+const BEAR_ATTACK = [
+  '.............oooooooo.......................',
+  '.........ooooouuuuuuuuooo........oo..oo.....',
+  '......ooouuuuuuuuuuuuuuuuuoo....ouUoouUo....',
+  '....oouuuuuuuuuuuuuuuuuuuuuuoo.ouuuuuuuuo...',
+  '...ouuuuuuuuuuuuuuuuuuuuuuuuuuoouuuuuZuuuu..',
+  '..ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuOOOO.',
+  '.ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuOOOOOK',
+  '.ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuWWxx..',
+  'ouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUxxx...',
+  'UouuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUWWOOO.',
+  'UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuUU......',
+  'UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuU.......',
+  '.UUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuooo....',
+  '.UUUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuW.',
+  '..UUUuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuWW.',
+  '...UUUuuuuuuuuUUUUUUUUUUuuuuuuuuuuUUUUUUUUW.',
+  '....UUUuuuuuuuUUUUUUUUUUuuuuuuuUU...........',
+  '....UUuuuuUU..........UuuuuuuU..............',
+  '....UUuuuuU............Uuuuuuu..............',
+  '...UUuuuuU.............Uuuuuuuu.............',
+  '...UUuuuuU..............Uuuuuuu.............',
+  '..UUuuuuU...............Uuuuuuuu............',
+  '..UUuuuuU................Uuuuuuu............',
+  '..UUuuuuU................Uuuuuuuu...........',
+  '..UUuuuuuU...............UuuuuuuuU..........',
+  '..UUUUWUWU...............UUUUUWUWU..........',
+];
+
+export function bearFrames() {
+  return {
+    bearWalkA: makeSprite(rowsOf(BEAR_BODY, BEAR_LEGS_A)),
+    bearWalkB: makeSprite(rowsOf(BEAR_BODY, BEAR_LEGS_B)),
+    bearAttack: makeSprite(BEAR_ATTACK),
   };
 }
