@@ -1,9 +1,7 @@
 // Emberwood Survival — unified input manager.
-// One job: turn raw keyboard and pointer events into semantic game actions, so
-// the world never reads a key code. Held actions stay true while the key is
-// down; pressed actions fire once per keydown and are consumed each step.
+// One job: translate raw keyboard and pointer events into semantic game actions
+// so simulation logic never couples to key codes or DOM coordinates directly.
 
-// Key table: physical key -> semantic action. One action may have many keys.
 const KEYMAP = {
   KeyA: 'MOVE_LEFT',
   ArrowLeft: 'MOVE_LEFT',
@@ -14,8 +12,13 @@ const KEYMAP = {
   KeyB: 'BUILD_FIRE',
   KeyQ: 'BUILD_WALL',
   KeyR: 'BUILD_TRAP',
+  KeyS: 'BUILD_SHELTER',
   KeyT: 'TORCH',
   KeyC: 'ROAST',
+  KeyK: 'COOK_SHROOM',
+  KeyF: 'BANDAGE',
+  KeyH: 'USE_HERB',
+  KeyV: 'CRAFT_SPEAR',
   KeyU: 'AXE2',
   Enter: 'USE',
   Digit1: 'SLOT_1',
@@ -23,13 +26,13 @@ const KEYMAP = {
   Digit3: 'SLOT_3',
   Digit4: 'SLOT_4',
   Digit5: 'SLOT_5',
+  Digit6: 'SLOT_6',
+  Digit7: 'SLOT_7',
   KeyP: 'PAUSE',
   Escape: 'PAUSE',
   KeyM: 'MUTE',
 };
 
-// Game keys only: prevent the browser's defaults (scrolling on Space/arrows)
-// while the canvas holds focus, and nowhere else.
 const GAME_KEYS = new Set(Object.keys(KEYMAP));
 
 export class InputManager {
@@ -37,33 +40,47 @@ export class InputManager {
     this.canvas = canvas;
     this.held = new Set();
     this.pressed = new Set();
-    // Pointer intent the world reads: a world-x the player walks toward, or
-    // null when the player steers with keys. A click also selects HUD slots.
     this.walkTarget = null;
-    this.click = null; // { x, y } in canvas CSS pixels, consumed each step
-    this.onFirstGesture = null; // set by main.js: unlocks the AudioContext
+    this.click = null; // { x, y, worldX? } in canvas logical CSS pixels (1280x720)
+    this.onFirstGesture = null;
     this._gestureSeen = false;
 
     window.addEventListener('keydown', (e) => {
-      if (GAME_KEYS.has(e.code)) e.preventDefault();
+      const target = e.target;
+      const inControl = target instanceof HTMLElement
+        && Boolean(target.closest('button, a, input, select, textarea'));
+      // Allow native keyboard activation on focused overlay buttons (Space/Enter).
+      if (GAME_KEYS.has(e.code) && !(inControl && (e.code === 'Space' || e.code === 'Enter'))) {
+        e.preventDefault();
+      }
       if (e.repeat) return;
+      if (inControl && (e.code === 'Space' || e.code === 'Enter')) return;
       const action = KEYMAP[e.code];
       if (!action) return;
       this.held.add(action);
       this.pressed.add(action);
       this._gesture();
     });
+
     window.addEventListener('keyup', (e) => {
       const action = KEYMAP[e.code];
       if (action) this.held.delete(action);
     });
+
     window.addEventListener('blur', () => {
       this.held.clear();
       this.walkTarget = null;
     });
+
     canvas.addEventListener('pointerdown', (e) => {
       const rect = canvas.getBoundingClientRect();
-      this.click = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      // Map pointer coordinates into the logical 1280x720 canvas space even when scaled.
+      const scaleX = rect.width > 0 ? 1280 / rect.width : 1;
+      const scaleY = rect.height > 0 ? 720 / rect.height : 1;
+      this.click = {
+        x: (e.clientX - rect.left) * scaleX,
+        y: (e.clientY - rect.top) * scaleY,
+      };
       this._gesture();
     });
   }
@@ -78,9 +95,13 @@ export class InputManager {
     return this.held.has(action);
   }
 
-  // True once per keydown. Call at the end of each fixed step to clear.
   wasPressed(action) {
     return this.pressed.has(action);
+  }
+
+  /** Inject a semantic action (e.g. clicking a HUD crafting chip). */
+  triggerAction(action) {
+    this.pressed.add(action);
   }
 
   endStep() {
@@ -88,7 +109,6 @@ export class InputManager {
     this.click = null;
   }
 
-  // Movement axis from keys, -1 / 0 / 1. Pointer walking overrides it.
   axis() {
     const left = this.isHeld('MOVE_LEFT') ? 1 : 0;
     const right = this.isHeld('MOVE_RIGHT') ? 1 : 0;

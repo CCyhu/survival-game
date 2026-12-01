@@ -1,10 +1,8 @@
-// Emberwood Survival — the game's states, as tables, not scattered flags.
-// One job: name every screen and every time-of-day phase the game can be in,
-// the events that move between them, and a ?state= switcher that renders any
-// one of them alone for a visual check.
+// Emberwood Survival — explicit state machine for screens, phases, and weather.
+// One job: define every reachable screen and time-of-day phase as lookup tables,
+// enforce legal transitions, generate contextual objectives, and handle ?state=.
 
-// Screens. Each has the DOM overlay it shows (null means the canvas alone)
-// and the events it answers. An event not listed for a screen is ignored.
+// Screens. Each maps to its DOM overlay (null = canvas gameplay) and valid events.
 export const STATE_TABLE = {
   title: { overlay: 'title-screen', events: ['START'] },
   playing: { overlay: null, events: ['PAUSE', 'DIE'] },
@@ -12,14 +10,14 @@ export const STATE_TABLE = {
   over: { overlay: 'end-screen', events: ['RESTART'] },
 };
 
-// Phases of one day. darkness is 0 in full daylight and 1 at full night.
+// Phases of one 90s day. Darkness slides continuously in render.js; table holds targets.
 export const PHASE_TABLE = {
   day: { darkness: 0, label: 'Daytime' },
   dusk: { darkness: 0.55, label: 'Dusk' },
   night: { darkness: 1, label: 'Night' },
 };
 
-// Legal moves: [from, event] -> to. Anything not in the table is a no-op.
+// Legal moves: [from, event] -> to. Unlisted pairs are ignored.
 const TRANSITIONS = {
   'title:START': 'playing',
   'playing:PAUSE': 'paused',
@@ -33,10 +31,10 @@ export class StateMachine {
   constructor() {
     this.screen = 'title';
     this.phase = 'day';
-    this.phaseT = 0; // seconds into the current phase
+    this.phaseT = 0;
   }
 
-  // Returns the new screen, or null when the event does nothing here.
+  /** Attempt a transition; returns the destination screen or null if invalid. */
   transition(event) {
     const next = TRANSITIONS[`${this.screen}:${event}`];
     if (!next) return null;
@@ -44,6 +42,7 @@ export class StateMachine {
     return next;
   }
 
+  /** Set the current time-of-day phase and reset the phase timer. */
   setPhase(phase) {
     if (!PHASE_TABLE[phase]) return;
     this.phase = phase;
@@ -58,13 +57,14 @@ export class StateMachine {
     return PHASE_TABLE[this.phase].label;
   }
 
-  // Debug switcher: ?state=title|playing|paused|day|dusk|night|over renders
-  // that state alone, with mock data, so every state can be eyeballed in one
-  // pass. A screen name sets the screen; a phase name sets the phase and
-  // leaves the screen on playing.
+  /**
+   * Debug switcher: ?state=title|playing|paused|day|dusk|night|over|game-over|rain
+   * stages that state directly for visual inspection.
+   */
   applyDebugParam(search) {
-    const want = new URLSearchParams(search).get('state');
-    if (!want) return false;
+    const raw = new URLSearchParams(search).get('state');
+    if (!raw) return false;
+    const want = raw === 'game-over' ? 'over' : raw;
     if (STATE_TABLE[want]) {
       this.screen = want;
       if (want === 'playing') this.phase = 'day';
@@ -75,6 +75,40 @@ export class StateMachine {
       this.phase = want;
       return true;
     }
+    if (want === 'rain') {
+      this.screen = 'playing';
+      this.phase = 'day';
+      return 'rain';
+    }
     return false;
   }
+}
+
+/** Return a single concise objective line for the pause menu based on live state. */
+export function currentObjective(world, sm) {
+  const hasFire = world.builds.some((b) => b.type === 'fire');
+  const hasShelter = world.builds.some((b) => b.type === 'shelter');
+  if (world.needs.health < 40) {
+    return 'Low health — press F for a Bandage (2 Berries) or H to use an Herb.';
+  }
+  if (world.weather === 'rain' && !hasShelter) {
+    return 'Heavy rain shrinks unsheltered fires — gather 8 Wood & 4 Stone and press S to build a Shelter.';
+  }
+  if (sm.phase === 'night') {
+    return world.day >= 3
+      ? 'Night wave active — watch for the Bear! Parry (!) with Space or thrust Spear (V).'
+      : 'Hold the firelight through the night — parry (!) when a wolf telegraphs.';
+  }
+  if (sm.phase === 'dusk') {
+    return hasFire
+      ? 'Dusk is falling — place Walls (Q) or Traps (R) before the first wave arrives.'
+      : 'Dusk is falling — gather 5 Wood & 3 Stone and press B to light a Campfire.';
+  }
+  if (!hasFire) {
+    return 'Gather Wood & Stone (hold E) and press B to build a Campfire before dusk.';
+  }
+  if (!world.spear) {
+    return 'Craft a Spear (V, 4W 2S) for longer combat reach, or gather Mushrooms and Herbs.';
+  }
+  return 'Stockpile supplies, fortify with Walls (Q) & Shelter (S), and prepare for escalating night waves.';
 }

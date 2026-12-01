@@ -1,12 +1,8 @@
-// Emberwood Survival — the hand-in program (Node 22, standard library only).
-// What it does, in one paragraph: it copies this repository's game/ and
-// screenshots/ into the output directory and writes dossier.json there with
-// the vendored make.fun library, so the grader can check the entry and the
-// judge can read it. Run it locally with MAKEFUN_OUTPUT_DIR=out node main.ts
-// and read whatever it refuses there, before submitting.
-//
-// Serve the game locally first with `node serve.ts`, then open
-// http://localhost:8080 and play it in a desktop browser.
+// Emberwood Survival hand-in packager (Node 22 built-ins only).
+// Copies game/ and screenshots/ into the output folder (MAKEFUN_OUTPUT_DIR or
+// /output) and produces dossier.json via vendor/makefun-game.ts for validation
+// and judging. Test locally with `MAKEFUN_OUTPUT_DIR=out node main.ts`, and
+// play in desktop Chrome by serving game/ with `node serve.ts`.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
