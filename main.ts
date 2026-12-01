@@ -1,15 +1,12 @@
-// Emberwood Survival entry point (Node 22, standard library only) for the
-// best-survival-game-20261130-2200 bounty (makefun anchor 509671d38a7fc5e4d20d389ebe556cb704e4fb52 round 34428361).
+// Emberwood Survival — the hand-in program (Node 22, standard library only).
+// What it does, in one paragraph: it copies this repository's game/ and
+// screenshots/ into the output directory and writes dossier.json there with
+// the vendored make.fun library, so the grader can check the entry and the
+// judge can read it. Run it locally with MAKEFUN_OUTPUT_DIR=out node main.ts
+// and read whatever it refuses there, before submitting.
 //
-// Packages the offline 2D canvas survival game from game/ and the four rendered
-// stills from screenshots/ into /output (or MAKEFUN_OUTPUT_DIR locally), then
-// generates /output/dossier.json via vendor/makefun-game.ts. The game itself
-// runs a fixed 1/60s loop across a 2400px autumn forest clearing with day/dusk/night
-// cycles, health/hunger/warmth needs, 5-slot inventory, campfires, palisades,
-// spike traps, cooking, axe upgrades, and multi-variant wolf pack AI.
-//
-// Run locally with `node serve.ts` (http://localhost:8080) and verify packaging via:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Serve the game locally first with `node serve.ts`, then open
+// http://localhost:8080 and play it in a desktop browser.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';

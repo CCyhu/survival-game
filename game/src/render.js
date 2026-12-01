@@ -1,48 +1,20 @@
-// 2D Canvas renderer for Emberwood Survival: pre-renders static sky/mountain
-// and parallax forest layers onto offscreen canvases, applies DPR scaling (max 2x),
-// renders the scrolling 2400px clearing with articulated characters, wolves,
-// structures and atmospheric lighting, and paints the non-overlapping HUD.
+// Emberwood Survival — everything the eye sees.
+// One job: draw. It reads world + state and paints the canvas: three
+// pre-rendered phase backgrounds cross-faded by the time of day, hand-drawn
+// sprites, the HUD in the same art as the world, a clearing radar, and the
+// phase banners. It never mutates the world.
 
-import {
-  BUILD, DAY, DAY_LENGTH, FIELD, FONT, NODES, PLAYER, TOKENS, TORCH, TYPE, WOLF, WORLD,
-} from './config.js';
-import { SLOT_LABELS, SLOT_NAMES } from './world.js';
+import { WORLD, DAY, TOKENS, TYPE, COSTS, WOLF_TYPES, PLAYER } from './config.js';
+import { SLOT_NAMES, nearestFire } from './world.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-
-/** Shared HUD hitboxes so pointer clicks in main.js match the painted slots and craft bar. */
-export const INVENTORY_GEOMETRY = { x: 16, y: 632, size: 64, gap: 10, count: 5 };
-export const CRAFT_GEOMETRY = {
-  x: 398,
-  y: 632,
-  w: 88,
-  h: 64,
-  gap: 8,
-  items: [
-    { key: 'B', label: 'Fire', cost: '4W 2S', action: 'buildFire' },
-    { key: 'Q', label: 'Wall', cost: '4W', action: 'buildWall' },
-    { key: 'R', label: 'Trap', cost: '2W 2S', action: 'buildTrap' },
-    { key: 'T', label: 'Torch', cost: '1W', action: 'craftTorch' },
-    { key: 'C', label: 'Roast', cost: '1M @Fire', action: 'cookMeat' },
-    { key: 'U', label: 'Axe II', cost: '4W 4S', action: 'upgradeAxe' },
-  ],
-};
-
-function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
-
-function hexRgb(hex) {
-  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
-}
-
-function mixHex(a, b, t) {
-  const ca = hexRgb(a);
-  const cb = hexRgb(b);
-  return `rgb(${Math.round(lerp(ca[0], cb[0], t))}, ${Math.round(lerp(ca[1], cb[1], t))}, ${Math.round(lerp(ca[2], cb[2], t))})`;
+// Smooth darkness from the clock, not the phase table: the light slides from
+// day into dusk, into night, and back at dawn, instead of snapping.
+export function smoothDarkness(dayT) {
+  if (dayT < DAY.day) return 0;
+  if (dayT < DAY.day + DAY.dusk) return ((dayT - DAY.day) / DAY.dusk) * 0.55;
+  if (dayT < DAY.day + DAY.dusk + 5) return 0.55 + ((dayT - DAY.day - DAY.dusk) / 5) * 0.45;
+  if (dayT < DAY.total - 5) return 1;
+  return Math.max(0, 1 - (dayT - (DAY.total - 5)) / 5);
 }
 
 function roundRect(ctx, x, y, w, h, r) {
@@ -55,1255 +27,705 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const fonts = new Map();
-  const layers = { day: null, dusk: null, night: null };
-  const forestStrips = { day: null, dusk: null, night: null };
+function fontFor(role) {
+  const t = TYPE[role];
+  return `${t.weight} ${t.size}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+}
 
-  function resize() {
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
-  }
-
-  function text(value, x, y, size, color, align, weight, outline, tabular) {
-    const key = `${weight || ''}:${size}:${tabular ? 't' : 'p'}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight ? weight + ' ' : ''}${size}px ${FONT}`);
-    context.font = fonts.get(key);
-    context.fillStyle = color;
-    context.textAlign = align || 'left';
-    context.textBaseline = 'alphabetic';
-    if (outline) {
-      context.strokeStyle = outline;
-      context.lineWidth = Math.max(3, size / 4.5);
-      context.lineJoin = 'round';
-      context.strokeText(value, x, y);
-    }
-    context.fillText(value, x, y);
-  }
-
-  function skyColors(dark) {
-    if (dark < 0.5) {
-      const t = dark * 2;
-      return {
-        top: mixHex(TOKENS.sky.day.top, TOKENS.sky.dusk.top, t),
-        bottom: mixHex(TOKENS.sky.day.bottom, TOKENS.sky.dusk.bottom, t),
-      };
-    }
-    const t = (dark - 0.5) * 2;
-    return {
-      top: mixHex(TOKENS.sky.dusk.top, TOKENS.sky.night.top, t),
-      bottom: mixHex(TOKENS.sky.dusk.bottom, TOKENS.sky.night.bottom, t),
+export class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = WORLD.viewW * this.dpr;
+    canvas.height = WORLD.viewH * this.dpr;
+    canvas.style.width = `${WORLD.viewW}px`;
+    canvas.style.height = `${WORLD.viewH}px`;
+    this.layers = {
+      day: this._paintLayer('day'),
+      dusk: this._paintLayer('dusk'),
+      night: this._paintLayer('night'),
     };
   }
 
-  function paintStaticSky(layer, dark) {
-    const ctx = layer.getContext('2d');
-    const colors = skyColors(dark);
-    const grad = ctx.createLinearGradient(0, 0, 0, FIELD.groundY);
-    grad.addColorStop(0, colors.top);
-    grad.addColorStop(1, colors.bottom);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, FIELD.width, FIELD.groundY);
+  // One static backdrop per phase, painted once to an offscreen canvas.
+  // Each frame draws the visible slice of one or two layers: two drawImage
+  // calls instead of hundreds of primitives.
+  _paintLayer(phase) {
+    const layer = document.createElement('canvas');
+    layer.width = WORLD.width;
+    layer.height = WORLD.viewH;
+    const c = layer.getContext('2d');
+    const top = phase === 'day' ? TOKENS.skyDayTop : phase === 'dusk' ? TOKENS.skyDuskTop : TOKENS.skyNightTop;
+    const bot = phase === 'day' ? TOKENS.skyDayBot : phase === 'dusk' ? TOKENS.skyDuskBot : TOKENS.skyNightBot;
+    const sky = c.createLinearGradient(0, 0, 0, WORLD.groundY);
+    sky.addColorStop(0, top);
+    sky.addColorStop(1, bot);
+    c.fillStyle = sky;
+    c.fillRect(0, 0, WORLD.width, WORLD.groundY);
 
-    // Distant jagged alpine ridge.
-    ctx.fillStyle = mixHex(TOKENS.mountainFar, TOKENS.nightShade, dark * 0.72);
-    ctx.beginPath();
-    ctx.moveTo(0, FIELD.groundY);
-    const peaks = [0, 140, 290, 440, 610, 790, 960, 1140, 1280];
-    const heights = [125, 195, 150, 230, 165, 215, 145, 200, 130];
-    for (let i = 0; i < peaks.length; i += 1) {
-      ctx.lineTo(peaks[i], FIELD.groundY - heights[i]);
+    // Sun by day, low sun at dusk, moon and stars at night.
+    if (phase === 'day') {
+      c.fillStyle = '#ffd977';
+      c.beginPath(); c.arc(330, 120, 46, 0, Math.PI * 2); c.fill();
+      c.fillStyle = 'rgba(255, 217, 119, 0.25)';
+      c.beginPath(); c.arc(330, 120, 78, 0, Math.PI * 2); c.fill();
+    } else if (phase === 'dusk') {
+      c.fillStyle = '#ff9e57';
+      c.beginPath(); c.arc(2070, 300, 54, 0, Math.PI * 2); c.fill();
+      c.fillStyle = 'rgba(255, 158, 87, 0.3)';
+      c.beginPath(); c.arc(2070, 300, 96, 0, Math.PI * 2); c.fill();
+    } else {
+      c.fillStyle = '#e8e4d2';
+      c.beginPath(); c.arc(1980, 130, 40, 0, Math.PI * 2); c.fill();
+      c.fillStyle = 'rgba(232, 228, 210, 0.18)';
+      c.beginPath(); c.arc(1980, 130, 68, 0, Math.PI * 2); c.fill();
+      c.fillStyle = 'rgba(247, 241, 227, 0.9)';
+      for (let i = 0; i < 90; i++) {
+        const x = (i * 263) % WORLD.width;
+        const y = (i * 97) % 300;
+        c.fillRect(x, y, 2, 2);
+      }
     }
-    ctx.lineTo(FIELD.width, FIELD.groundY);
-    ctx.closePath();
-    ctx.fill();
 
-    // Soft atmospheric valley mist over mountain bases.
-    const mist = ctx.createLinearGradient(0, FIELD.groundY - 130, 0, FIELD.groundY);
-    mist.addColorStop(0, 'rgba(255, 255, 255, 0)');
-    mist.addColorStop(1, dark > 0.6 ? 'rgba(28, 46, 72, 0.34)' : 'rgba(235, 240, 224, 0.28)');
-    ctx.fillStyle = mist;
-    ctx.fillRect(0, FIELD.groundY - 130, FIELD.width, 130);
+    // Far pine ridge, then a nearer ridge, then the ground.
+    const ridge = (baseY, color, hMin, hMax, step) => {
+      c.fillStyle = color;
+      for (let x = 0; x < WORLD.width; x += step) {
+        const h = hMin + ((x * 37) % 100) / 100 * (hMax - hMin);
+        c.beginPath();
+        c.moveTo(x, baseY);
+        c.lineTo(x + step / 2, baseY - h);
+        c.lineTo(x + step, baseY);
+        c.closePath();
+        c.fill();
+      }
+    };
+    ridge(560, TOKENS.pineFar, 60, 130, 64);
+    ridge(600, TOKENS.pine, 40, 90, 46);
+    const ground = c.createLinearGradient(0, WORLD.groundY, 0, WORLD.viewH);
+    ground.addColorStop(0, phase === 'night' ? '#1d2b1f' : phase === 'dusk' ? '#4a3d2c' : '#7a8a4d');
+    ground.addColorStop(1, phase === 'night' ? '#121a13' : phase === 'dusk' ? '#33291d' : '#5d6b3a');
+    c.fillStyle = ground;
+    c.fillRect(0, WORLD.groundY, WORLD.width, WORLD.viewH - WORLD.groundY);
+    c.fillStyle = phase === 'night' ? 'rgba(247,241,227,0.08)' : 'rgba(247,241,227,0.14)';
+    c.fillRect(0, WORLD.groundY, WORLD.width, 3);
+    return layer;
   }
 
-  function paintForestStrip(strip, dark) {
-    const ctx = strip.getContext('2d');
-    const w = strip.width;
-    const gy = FIELD.groundY;
+  // ---- the frame ----
 
-    // Far rolling hill silhouette.
-    ctx.fillStyle = mixHex(TOKENS.hillFar, TOKENS.nightShade, dark * 0.7);
-    ctx.beginPath();
-    ctx.moveTo(0, gy);
-    for (let x = 0; x <= w; x += 64) {
-      const a = (x / w) * Math.PI * 2;
-      ctx.lineTo(x, gy - 84 - Math.sin(a * 2 + 1.0) * 32 - Math.cos(a * 3) * 14);
+  render(world, sm, camX, now) {
+    const ctx = this.ctx;
+    this._camX = camX; // radar chevrons read the camera after the world draws
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const darkness = smoothDarkness(world.dayT);
+    this._drawSky(ctx, camX, darkness);
+    ctx.save();
+    ctx.translate(-camX, 0);
+    this._drawNodes(ctx, world, now);
+    this._drawBuilds(ctx, world, now);
+    this._drawWolves(ctx, world, now);
+    this._drawPlayer(ctx, world, now);
+    this._drawParticles(ctx, world);
+    this._drawFloats(ctx, world);
+    ctx.restore();
+    // Night falls on the world, not just the sky: one translucent wash over
+    // the sprites, so trees and wolves darken with the light. Glows draw
+    // after it and stay bright.
+    if (darkness > 0.05) {
+      ctx.fillStyle = `rgba(8, 16, 32, ${(darkness * 0.32).toFixed(3)})`;
+      ctx.fillRect(0, 0, WORLD.viewW, WORLD.viewH);
     }
-    ctx.lineTo(w, gy);
-    ctx.closePath();
-    ctx.fill();
+    this._drawLight(ctx, world, camX, darkness);
+    this._drawHud(ctx, world, sm, camX, darkness);
+    this._drawBanner(ctx, world);
+  }
 
-    // Background pine silhouettes along the ridge.
-    const pineSpots = [70, 175, 310, 445, 590, 735, 880, 1020, 1165, 1315, 1465, 1595, 1730];
-    ctx.fillStyle = mixHex(TOKENS.pine, TOKENS.nightShade, dark * 0.72);
-    for (let i = 0; i < pineSpots.length; i += 1) {
-      const px = pineSpots[i];
-      const ph = 115 + ((i * 53) % 75);
-      const base = gy - 36;
-      for (let tier = 0; tier < 3; tier += 1) {
-        const ty = base - tier * (ph * 0.25);
-        const tw = 34 - tier * 7;
-        const th = ph * 0.45;
+  _drawSky(ctx, camX, darkness) {
+    const vw = WORLD.viewW;
+    const vh = WORLD.viewH;
+    const slice = (layer, alpha) => {
+      if (alpha <= 0.01) return;
+      ctx.globalAlpha = Math.min(1, alpha);
+      ctx.drawImage(layer, camX, 0, vw, vh, 0, 0, vw, vh);
+    };
+    const dayA = 1 - Math.min(1, darkness / 0.55);
+    const duskA = 1 - Math.abs(darkness - 0.55) / 0.55;
+    const nightA = Math.max(0, (darkness - 0.55) / 0.45);
+    slice(this.layers.day, dayA);
+    slice(this.layers.dusk, duskA);
+    slice(this.layers.night, nightA);
+    ctx.globalAlpha = 1;
+  }
+
+  // ---- world sprites, all hand-drawn canvas shapes ----
+
+  _drawNodes(ctx, world, now) {
+    for (const n of world.nodes) {
+      if (n.hits <= 0) {
+        // A stump where a tree stood: it regrows at dawn.
+        ctx.fillStyle = TOKENS.oakTrunk;
+        ctx.fillRect(n.x - 9, WORLD.groundY - 14, 18, 14);
+        continue;
+      }
+      const sway = Math.sin(now / 900 + n.sway) * 2;
+      if (n.kind === 'oak') {
+        ctx.fillStyle = TOKENS.oakTrunk;
+        ctx.fillRect(n.x - 7, WORLD.groundY - 96, 14, 96);
+        ctx.fillStyle = TOKENS.oakCrown;
+        ctx.beginPath(); ctx.arc(n.x + sway - 22, WORLD.groundY - 108, 30, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(n.x + sway + 20, WORLD.groundY - 104, 28, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(n.x + sway, WORLD.groundY - 132, 32, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = TOKENS.leafB;
+        ctx.beginPath(); ctx.arc(n.x + sway - 8, WORLD.groundY - 118, 14, 0, Math.PI * 2); ctx.fill();
+      } else if (n.kind === 'pine') {
+        ctx.fillStyle = TOKENS.oakTrunk;
+        ctx.fillRect(n.x - 6, WORLD.groundY - 60, 12, 60);
+        ctx.fillStyle = TOKENS.pine;
+        for (let i = 0; i < 3; i++) {
+          const y = WORLD.groundY - 52 - i * 34;
+          const w = 58 - i * 14;
+          ctx.beginPath();
+          ctx.moveTo(n.x + sway, y - 34);
+          ctx.lineTo(n.x - w / 2, y);
+          ctx.lineTo(n.x + w / 2, y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (n.kind === 'rock') {
+        ctx.fillStyle = TOKENS.rock;
         ctx.beginPath();
-        ctx.moveTo(px - tw, ty);
-        ctx.lineTo(px, ty - th);
-        ctx.lineTo(px + tw, ty);
+        ctx.moveTo(n.x - 26, WORLD.groundY);
+        ctx.lineTo(n.x - 18, WORLD.groundY - 34);
+        ctx.lineTo(n.x + 8, WORLD.groundY - 42);
+        ctx.lineTo(n.x + 26, WORLD.groundY);
         ctx.closePath();
         ctx.fill();
+        ctx.fillStyle = 'rgba(247,241,227,0.25)';
+        ctx.beginPath();
+        ctx.moveTo(n.x - 18, WORLD.groundY - 34);
+        ctx.lineTo(n.x + 8, WORLD.groundY - 42);
+        ctx.lineTo(n.x + 2, WORLD.groundY - 18);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // Berry bush: green mound dotted with red berries.
+        ctx.fillStyle = '#3f6b35';
+        ctx.beginPath(); ctx.arc(n.x - 14, WORLD.groundY - 16, 20, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(n.x + 14, WORLD.groundY - 14, 18, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#d63a2f';
+        for (let i = 0; i < 5; i++) {
+          ctx.beginPath();
+          ctx.arc(n.x - 18 + i * 9, WORLD.groundY - 24 + (i % 2) * 10, 3.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
-      ctx.fillRect(px - 4, base - 10, 8, 14);
+      // Hits left: a thin ring above a worked node.
+      if (n.hits < n.maxHits) {
+        ctx.fillStyle = 'rgba(20,26,22,0.55)';
+        roundRect(ctx, n.x - 16, WORLD.groundY - 168, 32, 5, 2.5);
+        ctx.fill();
+        ctx.fillStyle = TOKENS.accent;
+        roundRect(ctx, n.x - 16, WORLD.groundY - 168, 32 * (n.hits / n.maxHits), 5, 2.5);
+        ctx.fill();
+      }
     }
+  }
 
-    // Near wooded hill.
-    ctx.fillStyle = mixHex(TOKENS.hillNear, TOKENS.nightShade, dark * 0.7);
-    ctx.beginPath();
-    ctx.moveTo(0, gy);
-    for (let x = 0; x <= w; x += 64) {
-      const a = (x / w) * Math.PI * 2;
-      ctx.lineTo(x, gy - 38 - Math.sin(a * 3 + 3.2) * 18);
+  _drawBuilds(ctx, world, now) {
+    for (const b of world.builds) {
+      if (b.type === 'fire') {
+        // Stone ring, crossed logs, a flickering three-tongue flame.
+        ctx.fillStyle = '#7c7c84';
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.arc(b.x + Math.cos(a) * 20, WORLD.groundY - 4 + Math.sin(a) * 4, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = TOKENS.oakTrunk;
+        ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(b.x - 16, WORLD.groundY - 6); ctx.lineTo(b.x + 16, WORLD.groundY - 14); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(b.x + 16, WORLD.groundY - 6); ctx.lineTo(b.x - 16, WORLD.groundY - 14); ctx.stroke();
+        const flick = Math.sin(now / 90) * 4 + Math.sin(now / 47) * 3;
+        ctx.fillStyle = '#ff7a3d';
+        ctx.beginPath();
+        ctx.moveTo(b.x - 12, WORLD.groundY - 10);
+        ctx.quadraticCurveTo(b.x - 16, WORLD.groundY - 44 + flick, b.x, WORLD.groundY - 52 + flick);
+        ctx.quadraticCurveTo(b.x + 16, WORLD.groundY - 44 + flick, b.x + 12, WORLD.groundY - 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffd977';
+        ctx.beginPath();
+        ctx.moveTo(b.x - 6, WORLD.groundY - 10);
+        ctx.quadraticCurveTo(b.x - 8, WORLD.groundY - 30 + flick, b.x, WORLD.groundY - 34 + flick);
+        ctx.quadraticCurveTo(b.x + 8, WORLD.groundY - 30 + flick, b.x + 6, WORLD.groundY - 10);
+        ctx.closePath();
+        ctx.fill();
+      } else if (b.type === 'wall') {
+        if (b.hp <= 0) continue;
+        ctx.fillStyle = '#8a6a42';
+        for (let i = 0; i < 3; i++) {
+          ctx.fillRect(b.x - 20 + i * 14, WORLD.groundY - 74, 11, 74);
+        }
+        ctx.fillStyle = '#6b4a2f';
+        ctx.fillRect(b.x - 24, WORLD.groundY - 60, 48, 5);
+        ctx.fillRect(b.x - 24, WORLD.groundY - 26, 48, 5);
+      } else if (b.type === 'trap') {
+        if (b.hp <= 0) continue;
+        ctx.fillStyle = '#c9b18a';
+        for (let i = -1; i <= 1; i++) {
+          ctx.beginPath();
+          ctx.moveTo(b.x + i * 14 - 6, WORLD.groundY);
+          ctx.lineTo(b.x + i * 14, WORLD.groundY - 26);
+          ctx.lineTo(b.x + i * 14 + 6, WORLD.groundY);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
     }
-    ctx.lineTo(w, gy);
+  }
+
+  _drawWolves(ctx, world, now) {
+    for (const w of world.wolfPool) {
+      if (!w.active) continue;
+      const type = WOLF_TYPES[w.variant];
+      const s = type.scale;
+      const x = w.x;
+      const y = WORLD.groundY;
+      const bob = Math.sin(now / 160 + x) * 2 * (w.state === 'approach' || w.state === 'lunge' ? 1 : 0);
+      const dir = w.dir;
+      ctx.save();
+      ctx.translate(x, y + bob);
+      ctx.scale(dir * s, s);
+      // Tail, body, head, ears, legs — one silhouette per variant.
+      ctx.fillStyle = type.fur;
+      ctx.beginPath();
+      ctx.moveTo(-26, -46);
+      ctx.quadraticCurveTo(-44, -52, -42, -34);
+      ctx.quadraticCurveTo(-30, -38, -26, -40);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(0, -44, 30, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(26, -56, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(18, -66); ctx.lineTo(22, -78); ctx.lineTo(28, -66); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(28, -66); ctx.lineTo(34, -78); ctx.lineTo(38, -64); ctx.closePath(); ctx.fill();
+      // Snout and red eyes: the threat reads at a glance.
+      ctx.fillStyle = type.belly;
+      ctx.beginPath();
+      ctx.ellipse(34, -52, 9, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff3b30';
+      ctx.beginPath(); ctx.arc(24, -60, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(31, -60, 2.4, 0, Math.PI * 2); ctx.fill();
+      // Legs, two-step gait.
+      const step = Math.sin(now / 110 + x) * 5;
+      ctx.strokeStyle = type.fur;
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(-16, -32); ctx.lineTo(-16 + step, 0); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(14, -32); ctx.lineTo(14 - step, 0); ctx.stroke();
+      // Alpha wears a scar and a darker mane.
+      if (w.variant === 'alpha') {
+        ctx.strokeStyle = '#c9b18a';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(-8, -58); ctx.lineTo(2, -48); ctx.stroke();
+        ctx.fillStyle = '#241f2b';
+        ctx.beginPath(); ctx.ellipse(-2, -58, 14, 8, 0, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+      // Telegraph: a "!" above the wolf is the parry window.
+      if (w.state === 'telegraph') {
+        ctx.font = fontFor('title');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = TOKENS.danger;
+        ctx.fillText('!', x, y - 96 * s);
+      }
+      // Hurt wolves show their remaining fight.
+      if (w.hp < type.hp) {
+        ctx.fillStyle = 'rgba(20,26,22,0.6)';
+        roundRect(ctx, x - 18, y - 86 * s, 36, 5, 2.5);
+        ctx.fill();
+        ctx.fillStyle = TOKENS.danger;
+        roundRect(ctx, x - 18, y - 86 * s, 36 * (w.hp / type.hp), 5, 2.5);
+        ctx.fill();
+      }
+    }
+  }
+
+  _drawPlayer(ctx, world, now) {
+    const p = world.player;
+    const x = p.x;
+    const y = WORLD.groundY;
+    const bob = p.moving ? Math.sin(now / 110) * 3 : Math.sin(now / 700) * 1.5;
+    ctx.save();
+    ctx.translate(x, y + bob);
+    ctx.scale(p.facing, 1);
+    // Hurt flash: a red ring, not a full-screen flash.
+    if (p.hurtT > 0) {
+      ctx.strokeStyle = `rgba(255, 59, 48, ${Math.min(1, p.hurtT * 2)})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(0, -52, 44, 0, Math.PI * 2); ctx.stroke();
+    }
+    // Cloak, hood, face shadow, belt — the survivor in autumn browns.
+    ctx.fillStyle = '#7a5230';
+    ctx.beginPath();
+    ctx.moveTo(-14, 0);
+    ctx.quadraticCurveTo(-18, -52, -8, -72);
+    ctx.lineTo(8, -72);
+    ctx.quadraticCurveTo(18, -52, 14, 0);
     ctx.closePath();
     ctx.fill();
-  }
-
-  function buildLayers() {
-    for (const [name, dark] of [['day', 0], ['dusk', 0.5], ['night', 1]]) {
-      const sky = document.createElement('canvas');
-      sky.width = FIELD.width;
-      sky.height = FIELD.groundY;
-      paintStaticSky(sky, dark);
-      layers[name] = sky;
-
-      const strip = document.createElement('canvas');
-      strip.width = 1800;
-      strip.height = FIELD.groundY;
-      paintForestStrip(strip, dark);
-      forestStrips[name] = strip;
+    ctx.fillStyle = '#8a6238';
+    ctx.beginPath(); ctx.arc(0, -76, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#241a12';
+    ctx.beginPath(); ctx.arc(3, -75, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#3d2c1c';
+    ctx.fillRect(-13, -30, 26, 5);
+    // Legs.
+    ctx.strokeStyle = '#4a3421';
+    ctx.lineWidth = 6;
+    const step = p.moving ? Math.sin(now / 110) * 7 : 0;
+    ctx.beginPath(); ctx.moveTo(-5, -8); ctx.lineTo(-5 + step, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(5, -8); ctx.lineTo(5 - step, 0); ctx.stroke();
+    // Axe: haft and head, swinging through the arc when the player swings.
+    const swing = p.swingAnim > 0 ? (1 - p.swingAnim) * 2.2 : 0.5;
+    ctx.save();
+    ctx.translate(12, -46);
+    ctx.rotate(-0.6 - swing);
+    ctx.strokeStyle = '#6b4a2f';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -26); ctx.stroke();
+    ctx.fillStyle = world.axe2 ? '#c9d4e0' : '#9aa0a8';
+    ctx.beginPath();
+    ctx.moveTo(0, -26); ctx.lineTo(14, -22); ctx.lineTo(14, -14); ctx.lineTo(0, -16);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    // Torch glow in hand while it burns.
+    if (p.torchT > 0) {
+      ctx.fillStyle = '#ffb454';
+      ctx.beginPath(); ctx.arc(-16, -50, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ff7a3d';
+      ctx.beginPath(); ctx.arc(-16, -56, 7, 0, Math.PI * 2); ctx.fill();
     }
+    ctx.restore();
   }
 
-  function drawBackground(state, dark) {
-    const drawCrossFade = (map, sx, sy, sw, sh, dx, dy, dw, dh) => {
-      if (dark <= 0.5) {
-        context.drawImage(map.day, sx, sy, sw, sh, dx, dy, dw, dh);
-        if (dark > 0) {
-          context.globalAlpha = dark * 2;
-          context.drawImage(map.dusk, sx, sy, sw, sh, dx, dy, dw, dh);
-          context.globalAlpha = 1;
-        }
+  _drawParticles(ctx, world) {
+    for (const pt of world.particles) {
+      if (!pt.active) continue;
+      const a = Math.max(0, pt.life / pt.max);
+      if (pt.kind === 'leaf') {
+        ctx.fillStyle = pt.hue > 0.5 ? TOKENS.leafB : TOKENS.leafA;
+        ctx.globalAlpha = a * 0.9;
+        ctx.beginPath();
+        ctx.ellipse(pt.x, pt.y, pt.size, pt.size * 0.6, pt.life, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'firefly') {
+        ctx.fillStyle = '#d8f7a0';
+        ctx.globalAlpha = a * (0.5 + 0.5 * Math.sin(pt.life * 8));
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2); ctx.fill();
+      } else if (pt.kind === 'ember') {
+        ctx.fillStyle = '#ffb454';
+        ctx.globalAlpha = a;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2); ctx.fill();
       } else {
-        context.drawImage(map.dusk, sx, sy, sw, sh, dx, dy, dw, dh);
-        context.globalAlpha = (dark - 0.5) * 2;
-        context.drawImage(map.night, sx, sy, sw, sh, dx, dy, dw, dh);
-        context.globalAlpha = 1;
+        ctx.fillStyle = '#c9b18a';
+        ctx.globalAlpha = a;
+        ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
       }
-    };
-
-    drawCrossFade(layers, 0, 0, FIELD.width, FIELD.groundY, 0, 0, FIELD.width, FIELD.groundY);
-    drawCelestials(state, dark);
-
-    // Parallax mid-forest strip scrolled at 0.45x camera speed.
-    const offset = Math.round(state.cameraX * 0.45);
-    const maxOffset = Math.max(0, 1800 - FIELD.width);
-    const clampedOffset = Math.min(maxOffset, Math.max(0, offset));
-    drawCrossFade(forestStrips, clampedOffset, 0, FIELD.width, FIELD.groundY, 0, 0, FIELD.width, FIELD.groundY);
+    }
+    ctx.globalAlpha = 1;
   }
 
-  function drawCelestials(state, dark) {
-    const t = state.time;
-    const dayAndDusk = DAY.daySeconds + DAY.duskSeconds;
-
-    if (dark > 0.25) {
-      const starAlpha = Math.min(1, (dark - 0.25) / 0.55);
-      for (const star of state.stars) {
-        context.globalAlpha = starAlpha * (0.35 + 0.65 * Math.abs(Math.sin(state.elapsed * 0.8 + star.tw)));
-        context.fillStyle = '#f4f1de';
-        context.beginPath();
-        context.arc(star.x, star.y, star.r, 0, Math.PI * 2);
-        context.fill();
-      }
-      context.globalAlpha = 1;
-    }
-
-    if (t < dayAndDusk) {
-      const arc = t / dayAndDusk;
-      const sx = 130 + arc * 1020;
-      const sy = 160 - Math.sin(arc * Math.PI) * 85;
-      const sunCol = mixHex(TOKENS.sun, '#ff8e53', Math.min(1, dark * 1.4));
-      context.fillStyle = `rgba(255, 216, 115, ${0.22 * (1 - dark * 0.5)})`;
-      context.beginPath();
-      context.arc(sx, sy, 56, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = sunCol;
-      context.beginPath();
-      context.arc(sx, sy, 32, 0, Math.PI * 2);
-      context.fill();
-    } else {
-      const nightArc = (t - dayAndDusk) / DAY.nightSeconds;
-      const mx = 860 + nightArc * 260;
-      const my = 152 - Math.sin(nightArc * Math.PI) * 28;
-      context.fillStyle = 'rgba(244, 241, 222, 0.16)';
-      context.beginPath();
-      context.arc(mx, my, 48, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = TOKENS.moon;
-      context.beginPath();
-      context.arc(mx, my, 26, 0, Math.PI * 2);
-      context.fill();
-      // Subtle moon craters.
-      context.fillStyle = 'rgba(180, 178, 160, 0.35)';
-      context.beginPath();
-      context.arc(mx - 7, my - 5, 5, 0, Math.PI * 2);
-      context.arc(mx + 8, my + 6, 3.5, 0, Math.PI * 2);
-      context.arc(mx + 2, my - 9, 2.5, 0, Math.PI * 2);
-      context.fill();
-    }
-
-    // Soft clouds across the upper sky.
-    const cloudCol = dark < 0.5
-      ? mixHex('#ffffff', '#f5b384', dark * 2)
-      : mixHex('#f5b384', '#223652', (dark - 0.5) * 2);
-    context.fillStyle = cloudCol;
-    context.globalAlpha = dark > 0.7 ? 0.25 : 0.48;
-    for (const c of state.clouds) {
-      context.beginPath();
-      context.arc(c.x, c.y, c.w * 0.22, 0, Math.PI * 2);
-      context.arc(c.x + c.w * 0.22, c.y - 8, c.w * 0.28, 0, Math.PI * 2);
-      context.arc(c.x + c.w * 0.48, c.y, c.w * 0.2, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.globalAlpha = 1;
-  }
-
-  function drawGround(state, dark) {
-    const gy = FIELD.groundY;
-    // Deep soil gradient.
-    const grad = context.createLinearGradient(0, gy, 0, FIELD.height);
-    grad.addColorStop(0, mixHex(TOKENS.ground, '#22170f', dark * 0.6));
-    grad.addColorStop(1, mixHex(TOKENS.groundDeep, '#140e09', dark * 0.65));
-    context.fillStyle = grad;
-    context.fillRect(0, gy, FIELD.width, FIELD.height - gy);
-
-    // Grass verge strip.
-    context.fillStyle = mixHex(TOKENS.groundTop, '#24351c', dark * 0.62);
-    context.fillRect(0, gy, FIELD.width, 12);
-
-    // World-anchored grass tufts and small pebbles scrolling with camera.
-    const startX = Math.floor(state.cameraX / 54) * 54;
-    const endX = state.cameraX + FIELD.width + 54;
-    context.strokeStyle = mixHex(TOKENS.groundTop, '#283b1f', dark * 0.62);
-    context.lineWidth = 2;
-    for (let wx = startX; wx <= endX; wx += 54) {
-      const sx = wx - state.cameraX;
-      const h = 7 + ((wx * 29) % 8);
-      context.beginPath();
-      context.moveTo(sx, gy + 11);
-      context.lineTo(sx - 4, gy + 11 - h);
-      context.moveTo(sx + 6, gy + 11);
-      context.lineTo(sx + 10, gy + 11 - h * 0.85);
-      context.stroke();
-      if (wx % 162 === 0) {
-        context.fillStyle = mixHex('#6d6258', '#2a2520', dark * 0.6);
-        context.beginPath();
-        context.ellipse(sx + 24, gy + 24, 7, 3.5, 0, 0, Math.PI * 2);
-        context.fill();
-      }
-    }
-  }
-
-  function drawNode(node, dark, time, camX, isTarget) {
-    const x = node.x - camX;
-    if (x < -120 || x > FIELD.width + 120) return;
-    const gy = FIELD.groundY;
-    const shakeX = node.hitShake > 0 ? Math.sin(node.hitShake * 28) * 4 * node.hitShake : 0;
-
-    if (!node.alive) {
-      context.fillStyle = mixHex(node.kind === 'rock' ? TOKENS.rockDark : TOKENS.treeTrunk, '#1a1a1a', dark * 0.55);
-      if (node.kind === 'rock') {
-        context.beginPath();
-        context.ellipse(x, gy - 5, 20, 7, 0, 0, Math.PI * 2);
-        context.fill();
-      } else if (node.kind === 'bush') {
-        context.beginPath();
-        context.ellipse(x, gy - 4, 14, 5, 0, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillRect(x - 11, gy - 15, 22, 15);
-        context.fillStyle = mixHex('#9e744c', '#3c2d1f', dark * 0.55);
-        context.beginPath();
-        context.ellipse(x, gy - 15, 11, 3.5, 0, 0, Math.PI * 2);
-        context.fill();
-      }
-      return;
-    }
-
-    const sway = Math.sin(time * 1.3 + node.sway) * 2.5;
-    const sc = node.scale || 1;
-
-    if (node.kind === 'oak') {
-      const tx = x + shakeX;
-      // Trunk + branches.
-      context.fillStyle = mixHex(TOKENS.treeTrunk, '#24170c', dark * 0.55);
-      context.beginPath();
-      context.moveTo(tx - 13 * sc, gy);
-      context.lineTo(tx - 8 * sc + sway * 0.25, gy - 112 * sc);
-      context.lineTo(tx + 8 * sc + sway * 0.25, gy - 112 * sc);
-      context.lineTo(tx + 13 * sc, gy);
-      context.closePath();
-      context.fill();
-      // Bark shading strip.
-      context.fillStyle = mixHex(TOKENS.treeBark, '#180f07', dark * 0.55);
-      context.fillRect(tx + 2 * sc, gy - 100 * sc, 5 * sc, 100 * sc);
-
-      // Foliage clusters — drawn as separate filled shapes so arcs never notch!
-      const baseHex = TOKENS.treeCanopy[node.canopy % TOKENS.treeCanopy.length];
-      const darkFoliage = mixHex(baseHex, '#18120c', 0.24 + dark * 0.45);
-      const mainFoliage = mixHex(baseHex, '#1a140e', dark * 0.5);
-      const lightFoliage = mixHex(baseHex, '#ffe49e', 0.22 * (1 - dark));
-
-      const puffs = [
-        [tx - 28 * sc + sway, gy - 124 * sc, 33 * sc, darkFoliage],
-        [tx + 28 * sc + sway, gy - 122 * sc, 32 * sc, darkFoliage],
-        [tx + sway, gy - 134 * sc, 38 * sc, mainFoliage],
-        [tx - 12 * sc + sway, gy - 156 * sc, 32 * sc, mainFoliage],
-        [tx + 14 * sc + sway, gy - 152 * sc, 29 * sc, mainFoliage],
-        [tx - 4 * sc + sway, gy - 166 * sc, 24 * sc, lightFoliage],
-      ];
-      for (const [px, py, pr, col] of puffs) {
-        context.fillStyle = col;
-        context.beginPath();
-        context.arc(px, py, pr, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else if (node.kind === 'pine') {
-      const tx = x + shakeX;
-      context.fillStyle = mixHex(TOKENS.treeTrunk, '#24170c', dark * 0.55);
-      context.fillRect(tx - 8 * sc, gy - 44 * sc, 16 * sc, 44 * sc);
-      const colMain = mixHex(TOKENS.pineCanopy, '#101d15', dark * 0.58);
-      const colShadow = mixHex('#1d3523', '#0b140e', dark * 0.58);
-      for (let tier = 0; tier < 3; tier += 1) {
-        const ty = gy - (36 + tier * 38) * sc;
-        const tw = (44 - tier * 10) * sc;
-        const th = (58 - tier * 6) * sc;
-        context.fillStyle = colShadow;
-        context.beginPath();
-        context.moveTo(tx - tw + sway * 0.4, ty);
-        context.lineTo(tx + sway * (0.5 + tier * 0.2), ty - th);
-        context.lineTo(tx + tw + sway * 0.4, ty);
-        context.closePath();
-        context.fill();
-        context.fillStyle = colMain;
-        context.beginPath();
-        context.moveTo(tx - tw + sway * 0.4, ty);
-        context.lineTo(tx + sway * (0.5 + tier * 0.2), ty - th);
-        context.lineTo(tx + 4 * sc + sway * 0.4, ty);
-        context.closePath();
-        context.fill();
-      }
-    } else if (node.kind === 'rock') {
-      const rx = x + shakeX;
-      context.fillStyle = mixHex(TOKENS.rock, '#2d323b', dark * 0.52);
-      context.beginPath();
-      context.moveTo(rx - 36, gy);
-      context.lineTo(rx - 26, gy - 40);
-      context.lineTo(rx + 2, gy - 54);
-      context.lineTo(rx + 32, gy - 24);
-      context.lineTo(rx + 34, gy);
-      context.closePath();
-      context.fill();
-
-      context.fillStyle = mixHex(TOKENS.rockDark, '#20242c', dark * 0.52);
-      context.beginPath();
-      context.moveTo(rx + 2, gy - 54);
-      context.lineTo(rx + 32, gy - 24);
-      context.lineTo(rx + 34, gy);
-      context.lineTo(rx + 6, gy);
-      context.closePath();
-      context.fill();
-
-      context.fillStyle = mixHex(TOKENS.rockLight, '#4c525c', dark * 0.52);
-      context.beginPath();
-      context.moveTo(rx - 26, gy - 40);
-      context.lineTo(rx + 2, gy - 54);
-      context.lineTo(rx - 4, gy - 26);
-      context.lineTo(rx - 22, gy - 20);
-      context.closePath();
-      context.fill();
-
-      // Moss cap.
-      context.fillStyle = mixHex(TOKENS.bush, '#1f3319', dark * 0.55);
-      context.beginPath();
-      context.ellipse(rx - 6, gy - 46, 13, 5, -0.25, 0, Math.PI * 2);
-      context.fill();
-    } else {
-      const bx = x + shakeX;
-      const bushDark = mixHex(TOKENS.bush, '#1a2e14', dark * 0.55);
-      const bushLight = mixHex(TOKENS.bushLight, '#27421f', dark * 0.55);
-      for (const [ox, oy, r, col] of [[-18, -18, 21, bushDark], [18, -18, 21, bushDark], [0, -30, 25, bushLight]]) {
-        context.fillStyle = col;
-        context.beginPath();
-        context.arc(bx + ox, gy + oy, r, 0, Math.PI * 2);
-        context.fill();
-      }
-      for (const [ox, oy] of [[-14, -24], [8, -36], [19, -20], [-2, -13], [-19, -11]]) {
-        context.fillStyle = mixHex(TOKENS.berry, '#6e1919', dark * 0.4);
-        context.beginPath();
-        context.arc(bx + ox, gy + oy, 4.3, 0, Math.PI * 2);
-        context.fill();
-        context.fillStyle = 'rgba(255, 220, 220, 0.6)';
-        context.beginPath();
-        context.arc(bx + ox - 1.2, gy + oy - 1.2, 1.3, 0, Math.PI * 2);
-        context.fill();
-      }
-    }
-
-    if (node.hp < node.maxHp) {
-      const pipY = node.kind === 'oak' ? gy - 204 * sc : node.kind === 'pine' ? gy - 176 * sc : gy - 70;
-      for (let i = 0; i < node.hp; i += 1) {
-        context.fillStyle = TOKENS.accent;
-        context.beginPath();
-        context.arc(x - ((node.hp - 1) * 6) + i * 12, pipY, 4, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else if (isTarget) {
-      const badgeY = node.kind === 'oak' ? gy - 208 * sc : node.kind === 'pine' ? gy - 180 * sc : gy - 72;
-      roundRect(context, x - 34, badgeY - 14, 68, 22, 11);
-      context.fillStyle = TOKENS.surface.panel;
-      context.fill();
-      text('[E] Gather', x, badgeY + 1, 12, TOKENS.accent, 'center', 700);
-    }
-  }
-
-  function drawFire(fire, time, camX) {
-    const x = fire.x - camX;
-    if (x < -120 || x > FIELD.width + 120) return;
-    const gy = FIELD.groundY;
-    const fuelFrac = Math.max(0.25, fire.fuel / fire.maxFuel);
-
-    // Warm ground glow under fire.
-    const g = context.createRadialGradient(x, gy - 6, 4, x, gy - 6, 75 * fuelFrac);
-    g.addColorStop(0, 'rgba(255, 160, 50, 0.35)');
-    g.addColorStop(1, 'rgba(255, 160, 50, 0)');
-    context.fillStyle = g;
-    context.beginPath();
-    context.ellipse(x, gy + 2, 75 * fuelFrac, 18, 0, 0, Math.PI * 2);
-    context.fill();
-
-    // Stone ring.
-    for (let i = 0; i < 8; i += 1) {
-      const a = (i / 8) * Math.PI * 2;
-      context.fillStyle = i % 2 === 0 ? '#747b85' : '#5e646e';
-      context.beginPath();
-      context.ellipse(x + Math.cos(a) * 26, gy - 4 + Math.sin(a) * 5, 7.5, 5, 0, 0, Math.PI * 2);
-      context.fill();
-    }
-    // Crossed logs.
-    context.strokeStyle = '#4e331e';
-    context.lineWidth = 7;
-    context.lineCap = 'round';
-    context.beginPath();
-    context.moveTo(x - 16, gy - 5);
-    context.lineTo(x + 15, gy - 17);
-    context.moveTo(x + 16, gy - 5);
-    context.lineTo(x - 15, gy - 17);
-    context.stroke();
-
-    // Multi-layered flickering flames.
-    const flick = Math.sin(time * 12) * 3.5 + Math.sin(time * 25) * 2;
-    const scale = 0.65 + 0.45 * fuelFrac;
-    const flame = (w, h, color) => {
-      context.fillStyle = color;
-      context.beginPath();
-      context.moveTo(x, gy - 15 - h * scale);
-      context.quadraticCurveTo(x + w * scale, gy - 28, x, gy - 12);
-      context.quadraticCurveTo(x - w * scale, gy - 28, x, gy - 15 - h * scale);
-      context.fill();
-    };
-    flame(17 + flick * 0.4, 42 + flick, TOKENS.fireEdge);
-    flame(12 + flick * 0.3, 31 + flick * 0.7, TOKENS.fireMid);
-    flame(7, 20 + flick * 0.5, TOKENS.fireCore);
-
-    // Fuel indicator bar if below 75%.
-    if (fire.fuel / fire.maxFuel < 0.75) {
-      roundRect(context, x - 20, gy + 12, 40, 5, 2.5);
-      context.fillStyle = 'rgba(0,0,0,0.5)';
-      context.fill();
-      roundRect(context, x - 19, gy + 13, 38 * (fire.fuel / fire.maxFuel), 3, 1.5);
-      context.fillStyle = TOKENS.accent;
-      context.fill();
-    }
-  }
-
-  function drawWall(wall, camX) {
-    const x = wall.x - camX;
-    if (x < -80 || x > FIELD.width + 80) return;
-    const gy = FIELD.groundY;
-    // Sharpened palisade stakes.
-    for (let i = 0; i < 4; i += 1) {
-      const sx = x - 24 + i * 14;
-      context.fillStyle = i % 2 === 0 ? '#7a5230' : '#6b4627';
-      context.beginPath();
-      context.moveTo(sx, gy);
-      context.lineTo(sx, gy - 68);
-      context.lineTo(sx + 6, gy - 82);
-      context.lineTo(sx + 12, gy - 68);
-      context.lineTo(sx + 12, gy);
-      context.closePath();
-      context.fill();
-    }
-    // Crossbeams & lashings.
-    context.fillStyle = '#50341c';
-    context.fillRect(x - 28, gy - 60, 56, 7);
-    context.fillRect(x - 28, gy - 30, 56, 7);
-    context.fillStyle = '#c4a676';
-    context.fillRect(x - 22, gy - 61, 4, 9);
-    context.fillRect(x + 18, gy - 61, 4, 9);
-
-    if (wall.hp < wall.maxHp) {
-      roundRect(context, x - 22, gy - 94, 44, 6, 3);
-      context.fillStyle = 'rgba(0, 0, 0, 0.55)';
-      context.fill();
-      roundRect(context, x - 21, gy - 93, 42 * (wall.hp / wall.maxHp), 4, 2);
-      context.fillStyle = TOKENS.accent;
-      context.fill();
-    }
-  }
-
-  function drawTrap(trap, camX) {
-    const x = trap.x - camX;
-    if (x < -60 || x > FIELD.width + 60) return;
-    const gy = FIELD.groundY;
-    const lift = trap.snapAnim > 0 ? Math.sin(trap.snapAnim * Math.PI) * 8 : 0;
-    context.fillStyle = '#5a3d24';
-    context.fillRect(x - 22, gy - 6, 44, 6);
-    // Sharpened timber/stone spikes.
-    context.fillStyle = '#adb5bd';
-    for (const sx of [-14, 0, 14]) {
-      context.beginPath();
-      context.moveTo(x + sx - 5, gy - 6);
-      context.lineTo(x + sx, gy - 22 - lift);
-      context.lineTo(x + sx + 5, gy - 6);
-      context.closePath();
-      context.fill();
-    }
-    // Uses pips.
-    for (let i = 0; i < trap.uses; i += 1) {
-      context.fillStyle = TOKENS.accent;
-      context.beginPath();
-      context.arc(x - 5 + i * 10, gy + 10, 2.5, 0, Math.PI * 2);
-      context.fill();
-    }
-  }
-
-  function drawWolf(state, wolf, dark, camX) {
-    const x = wolf.x - camX;
-    if (x < -110 || x > FIELD.width + 110) return;
-    const gy = FIELD.groundY;
-    const sc = wolf.scale || 1;
-    // Always orient cleanly with ctx.scale(facing, 1) so tail, snout, ears and legs never invert.
-    const facing = wolf.state === 'flee'
-      ? (wolf.x < state.player.x ? -1 : 1)
-      : (state.player.x >= wolf.x ? 1 : -1);
-
-    const crouch = wolf.state === 'telegraph' ? 8 : 0;
-    const bob = wolf.state === 'stun' ? 0 : Math.sin(wolf.anim) * 3;
-    const baseColor = wolf.variant === 'alpha'
-      ? TOKENS.wolfAlpha
-      : wolf.variant === 'prowler'
-        ? TOKENS.wolfProwler
-        : TOKENS.wolf;
-    const bodyCol = wolf.hitFlash > 0 ? '#f7ead0' : mixHex(baseColor, '#1f242c', dark * 0.42);
-    const darkCol = wolf.hitFlash > 0 ? '#ffd66b' : mixHex(TOKENS.wolfDark, '#151920', dark * 0.42);
-
-    context.save();
-    context.translate(x, gy);
-    context.scale(facing * sc, sc);
-
-    // Bushy tail trailing behind (-x).
-    context.fillStyle = darkCol;
-    context.beginPath();
-    context.moveTo(-26, -28 + crouch * 0.4);
-    context.quadraticCurveTo(-50, -40, -54, -52 + bob * 0.8);
-    context.quadraticCurveTo(-40, -48, -28, -22 + crouch * 0.4);
-    context.closePath();
-    context.fill();
-
-    // Far legs.
-    const legSwing = wolf.state === 'telegraph' ? -4 : Math.sin(wolf.anim) * 8;
-    context.strokeStyle = darkCol;
-    context.lineWidth = 5;
-    context.lineCap = 'round';
-    for (const [lx, phase] of [[-18, 0], [16, 1]]) {
-      context.beginPath();
-      context.moveTo(lx, -22 + crouch);
-      context.lineTo(lx + (phase ? legSwing : -legSwing), 0);
-      context.stroke();
-    }
-
-    // Torso & chest.
-    context.fillStyle = bodyCol;
-    context.beginPath();
-    context.ellipse(0, -30 + crouch + bob * 0.35, 32, 15, -0.06, 0, Math.PI * 2);
-    context.fill();
-
-    // Alpha ruff mane.
-    if (wolf.variant === 'alpha') {
-      context.fillStyle = darkCol;
-      context.beginPath();
-      context.moveTo(8, -45 + crouch);
-      context.lineTo(18, -54 + crouch);
-      context.lineTo(25, -42 + crouch);
-      context.lineTo(14, -22 + crouch);
-      context.closePath();
-      context.fill();
-    }
-
-    // Near legs.
-    context.strokeStyle = bodyCol;
-    context.lineWidth = 5.5;
-    for (const [lx, phase] of [[-11, 1], [21, 0]]) {
-      context.beginPath();
-      context.moveTo(lx, -22 + crouch);
-      context.lineTo(lx + (phase ? legSwing : -legSwing), 0);
-      context.stroke();
-    }
-
-    // Head, snout, jaws and pointed ears (+x).
-    const hx = 30;
-    const hy = -42 + crouch + bob * 0.35;
-    context.fillStyle = bodyCol;
-    context.beginPath();
-    context.arc(hx, hy, 13.5, 0, Math.PI * 2);
-    context.fill();
-
-    // Snout.
-    context.beginPath();
-    context.moveTo(hx + 6, hy - 5);
-    context.lineTo(hx + 24, hy + 1);
-    context.lineTo(hx + 22, hy + 7);
-    context.lineTo(hx + 4, hy + 8);
-    context.closePath();
-    context.fill();
-
-    // Ears.
-    context.fillStyle = darkCol;
-    context.beginPath();
-    context.moveTo(hx - 7, hy - 10);
-    context.lineTo(hx - 2, hy - 25);
-    context.lineTo(hx + 4, hy - 10);
-    context.closePath();
-    context.fill();
-    context.beginPath();
-    context.moveTo(hx + 1, hy - 10);
-    context.lineTo(hx + 7, hy - 22);
-    context.lineTo(hx + 11, hy - 8);
-    context.closePath();
-    context.fill();
-
-    // Glowing eye (flares larger during telegraph).
-    context.fillStyle = wolf.state === 'telegraph' ? '#ff9f2e' : TOKENS.wolfEye;
-    context.beginPath();
-    context.arc(hx + 6, hy - 3, wolf.state === 'telegraph' ? 3.5 : 2.5, 0, Math.PI * 2);
-    context.fill();
-
-    context.restore();
-
-    // Telegraph warning indicator or stun stars or HP pips.
-    if (wolf.state === 'telegraph') {
-      roundRect(context, x - 12, gy - 84 * sc, 24, 22, 8);
-      context.fillStyle = TOKENS.need.health;
-      context.fill();
-      text('!', x, gy - 68 * sc, 15, TOKENS.text.primary, 'center', 700);
-    } else if (wolf.state === 'stun') {
-      for (let i = 0; i < 3; i += 1) {
-        const a = state.elapsed * 6 + (i * Math.PI * 2) / 3;
-        context.fillStyle = TOKENS.accent;
-        context.beginPath();
-        context.arc(x + Math.cos(a) * 16, gy - 68 * sc + Math.sin(a) * 4, 3, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else if (wolf.hp < wolf.maxHp) {
-      for (let i = 0; i < wolf.maxHp; i += 1) {
-        context.fillStyle = i < wolf.hp ? TOKENS.need.health : 'rgba(255,255,255,0.2)';
-        context.fillRect(x - (wolf.maxHp * 5) + i * 10, gy - 72 * sc, 8, 4);
-      }
-    }
-  }
-
-  function drawPlayer(state, dark, camX) {
-    const p = state.player;
-    const x = p.x - camX;
-    const gy = FIELD.groundY;
-    const bob = p.moving ? Math.abs(Math.sin(p.walkPhase)) * 3.5 : Math.sin(state.elapsed * 2) * 1.2;
-    const blink = state.health > 0 && p.invulnerable > 0 && Math.floor(p.invulnerable * 12) % 2 === 0;
-    if (blink) return;
-
-    context.save();
-    context.translate(x, gy);
-    context.scale(p.facing, 1);
-
-    // Striding boots.
-    const stride = p.moving ? Math.sin(p.walkPhase) * 9 : 0;
-    context.strokeStyle = '#3a2616';
-    context.lineWidth = 6;
-    context.lineCap = 'round';
-    context.beginPath();
-    context.moveTo(-5, -16);
-    context.lineTo(-5 - stride, 0);
-    context.moveTo(6, -16);
-    context.lineTo(6 + stride, 0);
-    context.stroke();
-
-    // Flowing cloak.
-    context.fillStyle = mixHex(TOKENS.playerCloak, '#4d300f', dark * 0.42);
-    context.beginPath();
-    context.moveTo(-16, -6);
-    context.quadraticCurveTo(-22 - (p.moving ? 5 : 0), -42, -9, -54 - bob * 0.3);
-    context.lineTo(10, -54 - bob * 0.3);
-    context.quadraticCurveTo(18, -36, 15, -6);
-    context.closePath();
-    context.fill();
-
-    // Belt and leather satchel.
-    context.fillStyle = '#4e331e';
-    context.fillRect(-15, -26, 30, 5);
-    context.fillStyle = '#8b5c34';
-    context.fillRect(-20, -32, 10, 12);
-
-    // Warm autumn scarf.
-    context.fillStyle = mixHex(TOKENS.playerScarf, '#5e2214', dark * 0.4);
-    context.fillRect(-10, -56 - bob * 0.3, 20, 7);
-    context.beginPath();
-    context.moveTo(-10, -53 - bob * 0.3);
-    context.lineTo(-22 - (p.moving ? 6 : 0), -42);
-    context.lineTo(-14, -39);
-    context.closePath();
-    context.fill();
-
-    // Head and ranger hood.
-    context.fillStyle = mixHex(TOKENS.playerSkin, '#9a7048', dark * 0.42);
-    context.beginPath();
-    context.arc(1, -66 - bob * 0.35, 12.5, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = mixHex(TOKENS.playerHood, '#38210a', dark * 0.42);
-    context.beginPath();
-    context.arc(0, -68 - bob * 0.35, 14.5, Math.PI * 0.85, Math.PI * 2.1);
-    context.quadraticCurveTo(-18, -74, -14, -56);
-    context.closePath();
-    context.fill();
-
-    // Eye.
-    context.fillStyle = '#181410';
-    context.beginPath();
-    context.arc(6.5, -67 - bob * 0.35, 1.9, 0, Math.PI * 2);
-    context.fill();
-
-    // Axe in hand with swing motion and slash trail.
-    const swingFrac = p.swingAnim > 0 ? 1 - p.swingAnim / 0.28 : 0;
-    const armAngle = p.swingAnim > 0 ? lerp(-2.1, 0.55, swingFrac) : -0.65;
-    const hx = 10;
-    const hy = -42 - bob * 0.3;
-    const tipX = hx + Math.cos(armAngle) * 32;
-    const tipY = hy + Math.sin(armAngle) * 32;
-
-    context.strokeStyle = TOKENS.axeHandle;
-    context.lineWidth = 4;
-    context.beginPath();
-    context.moveTo(hx, hy);
-    context.lineTo(tipX, tipY);
-    context.stroke();
-
-    // Curved steel or Ember Axe blade.
-    context.fillStyle = p.axeTier >= 2 ? TOKENS.axeUpgraded : TOKENS.axe;
-    context.beginPath();
-    context.moveTo(tipX - 3, tipY - 3);
-    context.lineTo(tipX + 10, tipY - 8);
-    context.quadraticCurveTo(tipX + 14, tipY + 2, tipX + 7, tipY + 10);
-    context.lineTo(tipX - 3, tipY + 4);
-    context.closePath();
-    context.fill();
-
-    if (p.swingAnim > 0) {
-      context.strokeStyle = p.axeTier >= 2 ? 'rgba(255, 214, 107, 0.75)' : 'rgba(247, 234, 208, 0.65)';
-      context.lineWidth = 4;
-      context.beginPath();
-      context.arc(hx, hy, 38, -2.0, armAngle);
-      context.stroke();
-    }
-
-    // Lit torch in off-hand.
-    if (p.torchTimer > 0) {
-      context.strokeStyle = '#6b4a2f';
-      context.lineWidth = 3.5;
-      context.beginPath();
-      context.moveTo(-12, -36);
-      context.lineTo(-22, -52);
-      context.stroke();
-      const pulse = Math.sin(state.elapsed * 15) * 1.6;
-      context.fillStyle = TOKENS.fireEdge;
-      context.beginPath();
-      context.arc(-23, -55, 7 + pulse * 0.5, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = TOKENS.fireCore;
-      context.beginPath();
-      context.arc(-23, -55, 4 + pulse * 0.3, 0, Math.PI * 2);
-      context.fill();
-    }
-
-    context.restore();
-
-    // Gathering progress ring.
-    if (p.gathering) {
-      const speed = p.axeTier >= 2 ? PLAYER.upgradedGatherTime : PLAYER.gatherTime;
-      const frac = 1 - p.gatherTimer / speed;
-      context.strokeStyle = 'rgba(0, 0, 0, 0.45)';
-      context.lineWidth = 5;
-      context.beginPath();
-      context.arc(x, gy - 94, 11, 0, Math.PI * 2);
-      context.stroke();
-      context.strokeStyle = TOKENS.accent;
-      context.lineWidth = 4;
-      context.beginPath();
-      context.arc(x, gy - 94, 11, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
-      context.stroke();
-    }
-  }
-
-  function drawParticles(state, camX) {
-    for (const p of state.particles) {
-      if (!p.active) continue;
-      const sx = p.x - camX;
-      if (sx < -40 || sx > FIELD.width + 40) continue;
-      const alpha = Math.max(0, p.life / p.maxLife);
-      if (p.kind === 'ember') {
-        context.fillStyle = `rgba(255, 179, 71, ${alpha})`;
-        context.beginPath();
-        context.arc(sx, p.y, p.size, 0, Math.PI * 2);
-        context.fill();
-      } else if (p.kind === 'smoke') {
-        context.fillStyle = `rgba(180, 172, 162, ${alpha * 0.22})`;
-        context.beginPath();
-        context.arc(sx, p.y, p.size * (1.4 - alpha * 0.4), 0, Math.PI * 2);
-        context.fill();
-      } else if (p.kind === 'leaf') {
-        context.fillStyle = `rgba(210, 128, 46, ${alpha * 0.9})`;
-        context.save();
-        context.translate(sx, p.y);
-        context.rotate(p.life * 2.2);
-        context.fillRect(-4, -2, 8, 4);
-        context.restore();
-      } else if (p.kind === 'firefly') {
-        const glow = 0.35 + 0.65 * Math.abs(Math.sin(state.elapsed * 1.9 + p.seed));
-        context.fillStyle = `rgba(215, 255, 130, ${alpha * glow * 0.26})`;
-        context.beginPath();
-        context.arc(sx, p.y, 10, 0, Math.PI * 2);
-        context.fill();
-        context.fillStyle = `rgba(235, 255, 160, ${alpha * glow})`;
-        context.beginPath();
-        context.arc(sx, p.y, 2.3, 0, Math.PI * 2);
-        context.fill();
-      } else if (p.kind === 'spark') {
-        context.fillStyle = `rgba(255, 224, 120, ${alpha})`;
-        context.beginPath();
-        context.arc(sx, p.y, p.size, 0, Math.PI * 2);
-        context.fill();
-      } else if (p.kind === 'blood') {
-        context.fillStyle = `rgba(232, 74, 61, ${alpha})`;
-        context.beginPath();
-        context.arc(sx, p.y, p.size, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillStyle = `rgba(214, 174, 118, ${alpha})`;
-        context.fillRect(sx - 2, p.y - 2, 4, 4);
-      }
-    }
-
-    for (const f of state.floats) {
+  _drawFloats(ctx, world) {
+    ctx.font = fontFor('body');
+    ctx.textAlign = 'center';
+    for (const f of world.floats) {
       if (!f.active) continue;
-      const sx = f.x - camX;
-      if (sx < -120 || sx > FIELD.width + 120) continue;
-      context.globalAlpha = Math.max(0, Math.min(1, f.life));
-      text(f.text, sx, f.y, TYPE.float.size, f.color, 'center', TYPE.float.weight, TOKENS.outline);
+      ctx.globalAlpha = Math.min(1, f.life);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(24, 16, 6, 0.9)';
+      ctx.strokeText(f.text, f.x, f.y);
+      ctx.fillStyle = f.color;
+      ctx.fillText(f.text, f.x, f.y);
     }
-    context.globalAlpha = 1;
+    ctx.globalAlpha = 1;
   }
 
-  function drawDarkness(state, dark, camX) {
-    if (dark <= 0.02) return;
-    context.fillStyle = `rgba(5, 9, 22, ${dark * 0.56})`;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-
-    context.save();
-    context.globalCompositeOperation = 'lighter';
-    const glow = (x, y, r, strength) => {
-      const g = context.createRadialGradient(x, y, 4, x, y, r);
-      g.addColorStop(0, `rgba(255, 179, 71, ${strength})`);
-      g.addColorStop(1, 'rgba(255, 179, 71, 0)');
-      context.fillStyle = g;
-      context.beginPath();
-      context.arc(x, y, r, 0, Math.PI * 2);
-      context.fill();
+  // Night light: warm glows around fires and the torch, drawn additively
+  // over the world but under the HUD.
+  _drawLight(ctx, world, camX, darkness) {
+    if (darkness < 0.25) return;
+    const glow = (sx, radius, strength) => {
+      const g = ctx.createRadialGradient(sx, WORLD.groundY - 30, 8, sx, WORLD.groundY - 30, radius);
+      g.addColorStop(0, `rgba(255, 170, 80, ${0.34 * strength})`);
+      g.addColorStop(1, 'rgba(255, 170, 80, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(sx - radius, WORLD.groundY - 30 - radius, radius * 2, radius * 2);
     };
-    for (const fire of state.fires) {
-      if (!fire.active) continue;
-      const fuelScale = 0.65 + 0.35 * (fire.fuel / fire.maxFuel);
-      glow(fire.x - camX, FIELD.groundY - 30, (BUILD.campfire.lightRadius + 65) * fuelScale, 0.38 * dark);
+    for (const b of world.builds) {
+      if (b.type === 'fire') glow(b.x - camX, PLAYER.fireRadius * 1.15, darkness);
     }
-    const p = state.player;
-    if (p.torchTimer > 0) {
-      glow(p.x - camX, FIELD.groundY - 46, TORCH.lightRadius + 45, 0.28 * dark);
-    }
-    context.restore();
+    if (world.player.torchT > 0) glow(world.player.x - camX, PLAYER.torchRadius, darkness * 0.8);
   }
 
-  function drawEdgeThreats(state, camX) {
-    let leftThreat = false;
-    let rightThreat = false;
-    for (const wolf of state.wolves) {
-      if (!wolf.active || wolf.state === 'flee') continue;
-      if (wolf.x < camX + 20) leftThreat = true;
-      if (wolf.x > camX + FIELD.width - 20) rightThreat = true;
-    }
-    const drawChevron = (x, dir) => {
-      roundRect(context, x - 34, FIELD.groundY - 96, 68, 28, 14);
-      context.fillStyle = 'rgba(232, 74, 61, 0.88)';
-      context.fill();
-      text(dir < 0 ? '◀ Wolf' : 'Wolf ▶', x, FIELD.groundY - 77, 13, TOKENS.text.primary, 'center', 700);
+  // ---- the HUD, in the same art as the world ----
+
+  _drawHud(ctx, world, sm, camX, darkness) {
+    const vw = WORLD.viewW;
+    // Top bar: day and phase lead, the three needs follow, score trails.
+    ctx.fillStyle = TOKENS.panel;
+    roundRect(ctx, 12, 12, vw - 24, 64, 20);
+    ctx.fill();
+    ctx.strokeStyle = TOKENS.panelEdge;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = fontFor('section');
+    ctx.fillStyle = TOKENS.ink;
+    ctx.fillText(`Day ${world.day} · ${sm.phaseLabel}`, 28, 36);
+    // Day progress: a thin amber rule under the day label.
+    ctx.fillStyle = 'rgba(247,241,227,0.25)';
+    roundRect(ctx, 28, 56, 120, 4, 2);
+    ctx.fill();
+    ctx.fillStyle = TOKENS.accent;
+    roundRect(ctx, 28, 56, 120 * (world.dayT / DAY.total), 4, 2);
+    ctx.fill();
+
+    // Three needs: label, bar, number outside the bar (numbers inside the
+    // bar failed contrast at 3.22:1 and 1.72:1 in the last review).
+    const meter = (x, label, value, color) => {
+      ctx.font = fontFor('caption');
+      ctx.fillStyle = TOKENS.ink;
+      ctx.fillText(label, x, 36);
+      const bx = x + 62;
+      ctx.fillStyle = 'rgba(247,241,227,0.18)';
+      roundRect(ctx, bx, 28, 130, 16, 8);
+      ctx.fill();
+      ctx.fillStyle = color;
+      roundRect(ctx, bx, 28, 130 * Math.max(0, value / 100), 16, 8);
+      ctx.fill();
+      ctx.font = fontFor('caption');
+      ctx.fillStyle = value < 25 ? TOKENS.danger : TOKENS.ink;
+      ctx.fillText(String(Math.round(value)), bx + 138, 36);
     };
-    if (leftThreat) drawChevron(54, -1);
-    if (rightThreat) drawChevron(FIELD.width - 54, 1);
-  }
+    meter(268, 'Health', world.needs.health, TOKENS.health);
+    meter(548, 'Hunger', world.needs.hunger, TOKENS.hunger);
+    meter(828, 'Warmth', world.needs.warmth, TOKENS.warmth);
 
-  function meter(label, x, value, max, color) {
-    const labelW = 62;
-    const barX = x + labelW;
-    const barW = 126;
-    const barY = 26;
-    const barH = 14;
-    text(label, x, 38, TYPE.meterLabel.size, TOKENS.text.primary, 'left', TYPE.meterLabel.weight);
-    roundRect(context, barX, barY, barW, barH, barH / 2);
-    context.fillStyle = 'rgba(0, 0, 0, 0.48)';
-    context.fill();
-    const frac = Math.max(0, Math.min(1, value / max));
-    if (frac > 0) {
-      roundRect(context, barX + 2, barY + 2, Math.max(barH - 4, (barW - 4) * frac), barH - 4, (barH - 4) / 2);
-      context.fillStyle = color;
-      context.fill();
+    ctx.font = fontFor('section');
+    ctx.fillStyle = TOKENS.ink;
+    ctx.textAlign = 'right';
+    ctx.fillText(`Score ${world.score}`, vw - 28, 36);
+    ctx.textAlign = 'left';
+
+    // Clearing radar: the whole 2400px world in a strip, with wolf blips.
+    this._drawRadar(ctx, world, vw);
+
+    // Inventory: five slots, name under the icon, count in the corner,
+    // the selected slot lifted on an accent edge.
+    const slotW = 64;
+    const slotH = 62;
+    const y0 = WORLD.viewH - slotH - 12;
+    SLOT_NAMES.forEach((name, i) => {
+      const x0 = 16 + i * (slotW + 8);
+      const selected = world.selected === i;
+      ctx.fillStyle = TOKENS.panel;
+      roundRect(ctx, x0, y0, slotW, slotH, 13);
+      ctx.fill();
+      ctx.strokeStyle = selected ? TOKENS.accent : TOKENS.panelEdge;
+      ctx.lineWidth = selected ? 2 : 1;
+      ctx.stroke();
+      this._drawSlotIcon(ctx, SLOT_NAMES[i], x0 + slotW / 2, y0 + 22);
+      ctx.font = fontFor('tiny');
+      ctx.textAlign = 'center';
+      ctx.fillStyle = TOKENS.inkDim;
+      ctx.fillText(name.toUpperCase(), x0 + slotW / 2, y0 + 46);
+      ctx.font = fontFor('caption');
+      ctx.fillStyle = TOKENS.ink;
+      ctx.textAlign = 'right';
+      const key = ['wood', 'stone', 'berries', 'meat', 'torch'][i];
+      ctx.fillText(String(world.inv[key]), x0 + slotW - 8, y0 + 16);
+      ctx.textAlign = 'left';
+      ctx.font = fontFor('tiny');
+      ctx.fillStyle = TOKENS.inkDim;
+      ctx.fillText(String(i + 1), x0 + 8, y0 + 14);
+    });
+
+    // Build bar: one chip per craft, cost beside the key, unaffordable
+    // costs in the danger hue so the eye never has to guess.
+    const chips = [
+      { key: 'B', label: 'Fire', cost: COSTS.fire, ok: world.inv.wood >= COSTS.fire.wood && world.inv.stone >= COSTS.fire.stone },
+      { key: 'Q', label: 'Wall', cost: COSTS.wall, ok: world.inv.wood >= COSTS.wall.wood },
+      { key: 'R', label: 'Trap', cost: COSTS.trap, ok: world.inv.wood >= COSTS.trap.wood && world.inv.stone >= COSTS.trap.stone },
+      { key: 'T', label: 'Torch', cost: COSTS.torch, ok: world.inv.wood >= COSTS.torch.wood || world.inv.torch > 0 || world.player.torchT > 0 },
+      { key: 'C', label: 'Roast', cost: { meat: 1 }, ok: world.inv.meat > 0 && nearestFire(world, world.player.x) < PLAYER.fireRadius + 40 },
+      { key: 'U', label: 'Axe II', cost: world.axe2 ? null : COSTS.axe2, ok: world.axe2 || (world.inv.wood >= COSTS.axe2.wood && world.inv.stone >= COSTS.axe2.stone) },
+    ];
+    const costText = (cost) => {
+      if (!cost) return 'forged';
+      const unit = (k) => (k === 'wood' ? 'W' : k === 'stone' ? 'S' : 'M');
+      return Object.entries(cost).map(([k, n]) => `${n}${unit(k)}`).join(' ');
+    };
+    let cx = WORLD.viewW / 2 - 250;
+    const cy = WORLD.viewH - 46;
+    ctx.font = fontFor('caption');
+    for (const chip of chips) {
+      const text = `${chip.key} · ${chip.label} · ${costText(chip.cost)}`;
+      const w = ctx.measureText(text).width + 20;
+      ctx.fillStyle = TOKENS.panel;
+      roundRect(ctx, cx, cy - 14, w, 28, 14);
+      ctx.fill();
+      ctx.strokeStyle = TOKENS.panelEdge;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = chip.ok ? TOKENS.ink : TOKENS.danger;
+      ctx.fillText(text, cx + 10, cy);
+      cx += w + 8;
     }
-    text(String(Math.ceil(value)), barX + barW + 8, 38, TYPE.meterValue.size, TOKENS.text.primary, 'left', TYPE.meterValue.weight, null, true);
+
+    // Torch countdown, bottom-right where nothing else sits.
+    if (world.player.torchT > 0) {
+      ctx.font = fontFor('caption');
+      ctx.fillStyle = TOKENS.accent;
+      ctx.textAlign = 'right';
+      ctx.fillText(`Torch ${Math.ceil(world.player.torchT)}s`, vw - 28, y0 + 24);
+      ctx.textAlign = 'left';
+    }
+    // Axe II badge, just under the radar where nothing else sits.
+    if (world.axe2) {
+      ctx.font = fontFor('tiny');
+      ctx.fillStyle = TOKENS.accent;
+      ctx.textAlign = 'right';
+      ctx.fillText('AXE II', vw - 28, 136);
+      ctx.textAlign = 'left';
+    }
   }
 
-  function slotIcon(slot, x, y) {
-    context.save();
-    context.translate(x, y);
-    if (slot === 'wood') {
-      context.fillStyle = '#8d6339';
-      context.fillRect(-11, -4, 22, 8);
-      context.fillStyle = '#c49660';
-      context.beginPath();
-      context.arc(11, 0, 5.5, 0, Math.PI * 2);
-      context.fill();
-    } else if (slot === 'stone') {
-      context.fillStyle = '#8d939c';
-      context.beginPath();
-      context.moveTo(-10, 6);
-      context.lineTo(-6, -8);
-      context.lineTo(6, -9);
-      context.lineTo(11, 4);
-      context.lineTo(4, 8);
-      context.closePath();
-      context.fill();
-    } else if (slot === 'berries') {
-      context.fillStyle = '#df4848';
-      context.beginPath();
-      context.arc(-5, 2, 5.5, 0, Math.PI * 2);
-      context.arc(6, -2, 5.5, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = '#4a7a3d';
-      context.fillRect(-2, -10, 4, 6);
-    } else if (slot === 'meat') {
-      context.fillStyle = '#c94c38';
-      context.beginPath();
-      context.ellipse(-1, 0, 10, 7, -0.3, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = '#f7ead0';
-      context.fillRect(6, -3, 6, 4);
+  _drawSlotIcon(ctx, name, x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    if (name === 'Wood') {
+      ctx.fillStyle = '#8a6a42';
+      ctx.fillRect(-10, -4, 20, 8);
+      ctx.fillStyle = '#c9b18a';
+      ctx.beginPath(); ctx.arc(10, 0, 4, 0, Math.PI * 2); ctx.fill();
+    } else if (name === 'Stone') {
+      ctx.fillStyle = TOKENS.rock;
+      ctx.beginPath();
+      ctx.moveTo(-10, 6); ctx.lineTo(-6, -8); ctx.lineTo(6, -8); ctx.lineTo(10, 6);
+      ctx.closePath(); ctx.fill();
+    } else if (name === 'Berries') {
+      ctx.fillStyle = '#d63a2f';
+      ctx.beginPath(); ctx.arc(-5, 2, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(5, -2, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#3f6b35';
+      ctx.beginPath(); ctx.arc(0, -7, 4, 0, Math.PI * 2); ctx.fill();
+    } else if (name === 'Meat') {
+      ctx.fillStyle = '#b0553f';
+      ctx.beginPath(); ctx.ellipse(0, 0, 11, 7, 0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#f7f1e3';
+      ctx.beginPath(); ctx.arc(11, -6, 3, 0, Math.PI * 2); ctx.fill();
     } else {
-      context.fillStyle = '#8d6339';
-      context.fillRect(-2, -2, 4, 12);
-      context.fillStyle = '#ffd66b';
-      context.beginPath();
-      context.arc(0, -6, 6, 0, Math.PI * 2);
-      context.fill();
+      ctx.fillStyle = '#ffb454';
+      ctx.beginPath(); ctx.arc(0, -6, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#6b4a2f';
+      ctx.fillRect(-2, -2, 4, 10);
     }
-    context.restore();
+    ctx.restore();
   }
 
-  function banner(state) {
-    let message = null;
-    let color = TOKENS.accent;
-    const activeWolves = state.wolves.filter((w) => w.active && w.state !== 'flee').length;
-    if (state.phase === 'night') {
-      message = activeWolves > 0
-        ? `Night ${state.day} — ${activeWolves} ${activeWolves === 1 ? 'wolf' : 'wolves'} hunting. Hold the firelight!`
-        : `Night ${state.day} — stay warm and watch the dark`;
-      color = TOKENS.danger;
-    } else if (state.phase === 'dusk') {
-      const n = state.day === 1 ? 2 : Math.min(WOLF.maxCount, 1 + state.day);
-      message = `Dusk — ${n} wolves coming tonight. Build fires & defenses!`;
-      color = TOKENS.accent;
-    } else if (state.health < 35) {
-      message = 'Low Health — eat berries or roast meat at a fire';
-      color = TOKENS.danger;
-    } else if (state.hunger < 28) {
-      message = 'Hungry — eat Berries (3+Enter) or Meat (4+Enter)';
-      color = TOKENS.need.hunger;
-    } else if (state.warmth < 30) {
-      message = 'Chilled — stand near a Campfire or light a Torch';
-      color = TOKENS.need.warmth;
-    } else if (state.nearFire && state.inv.meat > 0) {
-      message = 'Near Campfire — press C to Roast Meat (+54 food, +22 HP)';
-      color = TOKENS.good;
+  _drawRadar(ctx, world, vw) {
+    const rw = 220;
+    const rh = 30;
+    const rx = vw - rw - 16;
+    const ry = 88;
+    ctx.fillStyle = TOKENS.panel;
+    roundRect(ctx, rx, ry, rw, rh, 10);
+    ctx.fill();
+    ctx.strokeStyle = TOKENS.panelEdge;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    const scale = rw / WORLD.width;
+    for (const b of world.builds) {
+      if (b.type === 'fire') {
+        ctx.fillStyle = TOKENS.accent;
+        ctx.beginPath(); ctx.arc(rx + b.x * scale, ry + rh / 2, 3, 0, Math.PI * 2); ctx.fill();
+      }
     }
-    if (!message) return;
-
-    context.font = `${TYPE.hud.weight} ${TYPE.hud.size}px ${FONT}`;
-    const w = context.measureText(message).width + 36;
-    const x = (FIELD.width - w) / 2;
-    const y = 76;
-    roundRect(context, x, y, w, 30, 15);
-    context.fillStyle = TOKENS.surface.panel;
-    context.fill();
-    context.strokeStyle = 'rgba(247, 234, 208, 0.18)';
-    context.lineWidth = 1;
-    context.stroke();
-    text(message, FIELD.width / 2, y + 20, TYPE.hud.size, color, 'center', TYPE.hud.weight);
-  }
-
-  function canAffordCraft(state, action) {
-    if (action === 'buildFire') return state.inv.wood >= BUILD.campfire.wood && state.inv.stone >= BUILD.campfire.stone;
-    if (action === 'buildWall') return state.inv.wood >= BUILD.wall.wood;
-    if (action === 'buildTrap') return state.inv.wood >= BUILD.trap.wood && state.inv.stone >= BUILD.trap.stone;
-    if (action === 'craftTorch') return state.inv.wood >= TORCH.wood;
-    if (action === 'cookMeat') return state.nearFire && state.inv.meat > 0;
-    if (action === 'upgradeAxe') return state.player.axeTier < 2 && state.inv.wood >= BUILD.upgrade.wood && state.inv.stone >= BUILD.upgrade.stone;
-    return false;
-  }
-
-  function drawMinimap(state) {
-    const mx = 980;
-    const my = 632;
-    const mw = 284;
-    const mh = 64;
-    roundRect(context, mx, my, mw, mh, 14);
-    context.fillStyle = TOKENS.surface.panel;
-    context.fill();
-    context.strokeStyle = 'rgba(247, 234, 208, 0.22)';
-    context.lineWidth = 1;
-    context.stroke();
-
-    text('CLEARING RADAR', mx + 12, my + 16, 10, TOKENS.text.muted, 'left', 700);
-    text('P Pause · Space Swing', mx + mw - 12, my + 16, 10, TOKENS.text.muted, 'right', 600);
-
-    const trackX = mx + 12;
-    const trackW = mw - 24;
-    const trackY = my + 38;
-    const toMapX = (wx) => trackX + (wx / WORLD.width) * trackW;
-
-    // Camera viewport window.
-    const camLeft = toMapX(state.cameraX);
-    const camWidth = (FIELD.width / WORLD.width) * trackW;
-    roundRect(context, camLeft, trackY - 12, camWidth, 24, 4);
-    context.fillStyle = 'rgba(247, 234, 208, 0.08)';
-    context.fill();
-    context.strokeStyle = 'rgba(247, 234, 208, 0.25)';
-    context.lineWidth = 1;
-    context.stroke();
-
-    // Horizon line.
-    context.strokeStyle = 'rgba(247, 234, 208, 0.22)';
-    context.beginPath();
-    context.moveTo(trackX, trackY);
-    context.lineTo(trackX + trackW, trackY);
-    context.stroke();
-
-    // Nodes.
-    for (const n of state.nodes) {
-      if (!n.alive) continue;
-      context.fillStyle = n.kind === 'bush' ? '#d64545' : n.kind === 'rock' ? '#8d939c' : '#588246';
-      context.fillRect(toMapX(n.x) - 1, trackY - 5, 2, 5);
-    }
-    // Walls & traps.
-    for (const w of state.walls) {
+    for (const w of world.wolfPool) {
       if (!w.active) continue;
-      context.fillStyle = '#c49660';
-      context.fillRect(toMapX(w.x) - 1.5, trackY - 8, 3, 10);
+      ctx.fillStyle = w.variant === 'alpha' ? '#ff3b30' : TOKENS.danger;
+      ctx.beginPath(); ctx.arc(rx + w.x * scale, ry + rh / 2, w.variant === 'alpha' ? 4 : 3, 0, Math.PI * 2); ctx.fill();
     }
-    for (const tr of state.traps) {
-      if (!tr.active) continue;
-      context.fillStyle = '#adb5bd';
-      context.fillRect(toMapX(tr.x) - 1.5, trackY - 3, 3, 4);
-    }
-    // Campfires.
-    for (const f of state.fires) {
-      if (!f.active) continue;
-      context.fillStyle = TOKENS.accent;
-      context.beginPath();
-      context.arc(toMapX(f.x), trackY, 4, 0, Math.PI * 2);
-      context.fill();
-    }
-    // Player.
-    context.fillStyle = '#ffffff';
-    context.beginPath();
-    context.arc(toMapX(state.player.x), trackY, 3.5, 0, Math.PI * 2);
-    context.fill();
-    // Wolves.
-    for (const wolf of state.wolves) {
-      if (!wolf.active || wolf.state === 'flee') continue;
-      context.fillStyle = TOKENS.need.health;
-      context.beginPath();
-      context.arc(toMapX(wolf.x), trackY, 3.5, 0, Math.PI * 2);
-      context.fill();
-    }
-  }
+    ctx.fillStyle = TOKENS.ink;
+    ctx.beginPath();
+    ctx.moveTo(rx + world.player.x * scale, ry + 4);
+    ctx.lineTo(rx + world.player.x * scale - 4, ry + 12);
+    ctx.lineTo(rx + world.player.x * scale + 4, ry + 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = fontFor('tiny');
+    ctx.fillStyle = TOKENS.inkDim;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    // Label under the pill: the 12px gap above it (HUD bar ends at y=76,
+    // pill starts at y=88) left the label half-clipped by the bar.
+    ctx.fillText('CLEARING', rx, ry + rh + 14);
 
-  function drawHud(state) {
-    // Top bar: Day/Phase | Health / Hunger / Warmth | Score + Axe tier.
-    roundRect(context, 16, 12, FIELD.width - 32, 54, 16);
-    context.fillStyle = TOKENS.surface.panel;
-    context.fill();
-    context.strokeStyle = 'rgba(247, 234, 208, 0.16)';
-    context.lineWidth = 1;
-    context.stroke();
-
-    const phaseLabel = state.phase === 'day' ? 'Daytime' : state.phase === 'dusk' ? 'Dusk' : 'Night';
-    text(`Day ${state.day} · ${phaseLabel}`, 32, 39, TYPE.hudLarge.size, TOKENS.text.primary, 'left', TYPE.hudLarge.weight, null, true);
-    const dayFrac = state.time / DAY_LENGTH;
-    context.fillStyle = 'rgba(255, 255, 255, 0.16)';
-    roundRect(context, 32, 48, 152, 5, 2.5);
-    context.fill();
-    context.fillStyle = state.phase === 'night' ? TOKENS.need.warmth : TOKENS.accent;
-    roundRect(context, 32, 48, Math.max(5, 152 * dayFrac), 5, 2.5);
-    context.fill();
-
-    meter('Health', 238, state.health, PLAYER.maxHealth, TOKENS.need.health);
-    meter('Hunger', 494, state.hunger, PLAYER.maxHunger, TOKENS.need.hunger);
-    meter('Warmth', 750, state.warmth, PLAYER.maxWarmth, TOKENS.need.warmth);
-
-    const axeTag = state.player.axeTier >= 2 ? 'Ember Axe' : 'Stone Axe';
-    text(`Score ${state.score}`, FIELD.width - 32, 36, TYPE.hudLarge.size, TOKENS.text.primary, 'right', TYPE.hudLarge.weight, null, true);
-    text(axeTag, FIELD.width - 32, 54, 11, state.player.axeTier >= 2 ? TOKENS.accent : TOKENS.text.muted, 'right', 700);
-
-    banner(state);
-
-    // Bottom-left: 5 named inventory slots.
-    const { x: startX, y, size: slotSize, gap, count: slotCount } = INVENTORY_GEOMETRY;
-    for (let i = 0; i < slotCount; i += 1) {
-      const sx = startX + i * (slotSize + gap);
-      roundRect(context, sx, y, slotSize, slotSize, 14);
-      context.fillStyle = TOKENS.surface.panel;
-      context.fill();
-      context.lineWidth = state.selected === i ? 2.5 : 1;
-      context.strokeStyle = state.selected === i ? TOKENS.accent : 'rgba(247, 234, 208, 0.22)';
-      context.stroke();
-      slotIcon(SLOT_NAMES[i], sx + slotSize / 2, y + 25);
-      const val = state.inv[SLOT_NAMES[i]];
-      text(String(val), sx + slotSize - 7, y + 17, 14, TOKENS.text.primary, 'right', 700, null, true);
-      text(String(i + 1), sx + 7, y + 16, 11, TOKENS.text.muted, 'left', 600);
-      text(SLOT_LABELS[i].toUpperCase(), sx + slotSize / 2, y + slotSize - 8, 10, TOKENS.text.muted, 'center', 700);
-    }
-
-    if (state.player.torchTimer > 0) {
-      roundRect(context, 16, 598, 118, 24, 12);
-      context.fillStyle = TOKENS.surface.panel;
-      context.fill();
-      text(`Torch ${Math.ceil(state.player.torchTimer)}s`, 75, 614, 12, TOKENS.accent, 'center', 700, null, true);
-    }
-
-    // Bottom-center: Build & Craft quick-bar.
-    const { x: cx, y: cy, w: cw, h: ch, gap: cgap, items } = CRAFT_GEOMETRY;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      const bx = cx + i * (cw + cgap);
-      const upgraded = item.action === 'upgradeAxe' && state.player.axeTier >= 2;
-      const ready = canAffordCraft(state, item.action);
-      roundRect(context, bx, cy, cw, ch, 14);
-      context.fillStyle = ready ? 'rgba(42, 32, 18, 0.92)' : TOKENS.surface.panel;
-      context.fill();
-      context.lineWidth = ready ? 1.5 : 1;
-      context.strokeStyle = upgraded
-        ? TOKENS.good
-        : ready
-          ? TOKENS.accent
-          : 'rgba(247, 234, 208, 0.16)';
-      context.stroke();
-
-      text(`[${item.key}]`, bx + 8, cy + 16, 11, ready ? TOKENS.accent : TOKENS.text.muted, 'left', 700);
-      text(upgraded ? 'Forged' : item.label, bx + cw / 2, cy + 36, 14, upgraded ? TOKENS.good : ready ? TOKENS.text.primary : TOKENS.text.muted, 'center', 700);
-      text(upgraded ? '2x Dmg' : item.cost, bx + cw / 2, cy + 53, 11, ready ? TOKENS.accent : TOKENS.text.muted, 'center', 600);
-    }
-
-    // Bottom-right: Clearing radar minimap.
-    drawMinimap(state);
-  }
-
-  function draw(state, screen, dark) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = '#0e1118';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-
-    const shakeX = state.shake > 0 ? Math.sin(state.elapsed * 55) * state.shake : 0;
-    const shakeY = state.shake > 0 ? Math.cos(state.elapsed * 48) * state.shake * 0.5 : 0;
-    context.setTransform(view.scale, 0, 0, view.scale, view.x + shakeX * view.scale, view.y + shakeY * view.scale);
-
-    const camX = state.cameraX;
-    drawBackground(state, dark);
-    drawGround(state, dark);
-
-    // Highlight closest gatherable node when playing.
-    let targetNode = null;
-    if (screen === SCREEN_PLAY) {
-      let bestDist = PLAYER.gatherRange;
-      for (const n of state.nodes) {
-        if (!n.alive) continue;
-        const d = Math.abs(n.x - state.player.x);
-        if (d < bestDist) { bestDist = d; targetNode = n; }
+    // Off-screen threat chevrons: a red arrow at the screen edge toward
+    // every wolf the camera cannot see, so danger never arrives unannounced.
+    for (const w of world.wolfPool) {
+      if (!w.active) continue;
+      const sx = w.x - this._camX;
+      if (sx > -20 && sx < WORLD.viewW + 20) continue;
+      const left = sx < 0;
+      const ex = left ? 18 : WORLD.viewW - 18;
+      const ey = WORLD.viewH / 2;
+      ctx.fillStyle = TOKENS.danger;
+      ctx.beginPath();
+      if (left) {
+        ctx.moveTo(ex - 8, ey - 10); ctx.lineTo(ex + 8, ey); ctx.lineTo(ex - 8, ey + 10);
+      } else {
+        ctx.moveTo(ex + 8, ey - 10); ctx.lineTo(ex - 8, ey); ctx.lineTo(ex + 8, ey + 10);
       }
+      ctx.closePath();
+      ctx.fill();
     }
-
-    for (const node of state.nodes) drawNode(node, dark, state.elapsed, camX, node === targetNode);
-    for (const trap of state.traps) if (trap.active) drawTrap(trap, camX);
-    for (const wall of state.walls) if (wall.active) drawWall(wall, camX);
-    for (const fire of state.fires) if (fire.active) drawFire(fire, state.elapsed, camX);
-    for (const wolf of state.wolves) if (wolf.active) drawWolf(state, wolf, dark, camX);
-    drawPlayer(state, dark, camX);
-    drawDarkness(state, dark, camX);
-    drawParticles(state, camX);
-    if (screen === SCREEN_PLAY) drawEdgeThreats(state, camX);
-    if (screen === SCREEN_PLAY || screen === SCREEN_PAUSED) drawHud(state);
   }
 
-  buildLayers();
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw };
+  _drawBanner(ctx, world) {
+    if (!world.banner) return;
+    const left = Math.max(0, world.banner.until - world.time);
+    const alpha = Math.min(1, left / 0.6, (3.2 - left) / 0.6 + 0.4);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.font = fontFor('section');
+    const w = ctx.measureText(world.banner.text).width + 44;
+    const x = (WORLD.viewW - w) / 2;
+    ctx.fillStyle = TOKENS.panel;
+    roundRect(ctx, x, 92, w, 44, 22);
+    ctx.fill();
+    ctx.strokeStyle = TOKENS.panelEdge;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = TOKENS.ink;
+    ctx.textAlign = 'center';
+    ctx.fillText(world.banner.text, WORLD.viewW / 2, 114);
+    if (world.banner.sub) {
+      ctx.font = fontFor('caption');
+      ctx.fillStyle = TOKENS.inkDim;
+      ctx.fillText(world.banner.sub, WORLD.viewW / 2, 146);
+    }
+    ctx.restore();
+  }
 }

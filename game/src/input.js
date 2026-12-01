@@ -1,126 +1,97 @@
-// Unified input manager for keyboard and mouse.
-// Converts raw DOM events (keydown, keyup, pointerdown, blur) into semantic game
-// actions: held keys steer and gather; pulse actions queue as bit flags and are
-// consumed once per step so presses between frames are never lost or doubled.
+// Emberwood Survival — unified input manager.
+// One job: turn raw keyboard and pointer events into semantic game actions, so
+// the world never reads a key code. Held actions stay true while the key is
+// down; pressed actions fire once per keydown and are consumed each step.
 
-import { FIELD } from './config.js';
+// Key table: physical key -> semantic action. One action may have many keys.
+const KEYMAP = {
+  KeyA: 'MOVE_LEFT',
+  ArrowLeft: 'MOVE_LEFT',
+  KeyD: 'MOVE_RIGHT',
+  ArrowRight: 'MOVE_RIGHT',
+  KeyE: 'GATHER',
+  Space: 'SWING',
+  KeyB: 'BUILD_FIRE',
+  KeyQ: 'BUILD_WALL',
+  KeyR: 'BUILD_TRAP',
+  KeyT: 'TORCH',
+  KeyC: 'ROAST',
+  KeyU: 'AXE2',
+  Enter: 'USE',
+  Digit1: 'SLOT_1',
+  Digit2: 'SLOT_2',
+  Digit3: 'SLOT_3',
+  Digit4: 'SLOT_4',
+  Digit5: 'SLOT_5',
+  KeyP: 'PAUSE',
+  Escape: 'PAUSE',
+  KeyM: 'MUTE',
+};
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_SWING = 4;
-export const ACTION_USE = 8;
-export const ACTION_BUILD_FIRE = 16;
-export const ACTION_BUILD_WALL = 32;
-export const ACTION_BUILD_TRAP = 64;
-export const ACTION_CRAFT_TORCH = 128;
-export const ACTION_COOK_MEAT = 256;
-export const ACTION_UPGRADE_AXE = 512;
+// Game keys only: prevent the browser's defaults (scrolling on Space/arrows)
+// while the canvas holds focus, and nowhere else.
+const GAME_KEYS = new Set(Object.keys(KEYMAP));
 
-const KEYMAP = [
-  { codes: ['ArrowLeft', 'KeyA'], kind: 'left' },
-  { codes: ['ArrowRight', 'KeyD'], kind: 'right' },
-  { codes: ['KeyE'], kind: 'gather' },
-  { codes: ['Enter'], kind: 'pulse', action: ACTION_CONFIRM | ACTION_USE },
-  { codes: ['Space'], kind: 'pulse', action: ACTION_SWING },
-  { codes: ['KeyP', 'Escape'], kind: 'pulse', action: ACTION_PAUSE },
-  { codes: ['KeyB'], kind: 'pulse', action: ACTION_BUILD_FIRE },
-  { codes: ['KeyQ'], kind: 'pulse', action: ACTION_BUILD_WALL },
-  { codes: ['KeyR'], kind: 'pulse', action: ACTION_BUILD_TRAP },
-  { codes: ['KeyT'], kind: 'pulse', action: ACTION_CRAFT_TORCH },
-  { codes: ['KeyC'], kind: 'pulse', action: ACTION_COOK_MEAT },
-  { codes: ['KeyU'], kind: 'pulse', action: ACTION_UPGRADE_AXE },
-  { codes: ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'], kind: 'select' },
-];
+export class InputManager {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.held = new Set();
+    this.pressed = new Set();
+    // Pointer intent the world reads: a world-x the player walks toward, or
+    // null when the player steers with keys. A click also selects HUD slots.
+    this.walkTarget = null;
+    this.click = null; // { x, y } in canvas CSS pixels, consumed each step
+    this.onFirstGesture = null; // set by main.js: unlocks the AudioContext
+    this._gestureSeen = false;
 
-const CODE_TO_KEY = new Map();
-for (const key of KEYMAP) {
-  for (const code of key.codes) CODE_TO_KEY.set(code, key);
-}
-
-export function createInput(canvas) {
-  let left = false;
-  let right = false;
-  let gather = false;
-  let actions = 0;
-  let select = null;
-  let click = null;
-
-  function logicalPoint(event) {
-    const rect = canvas.getBoundingClientRect();
-    const scale = Math.min(rect.width / FIELD.width, rect.height / FIELD.height);
-    const ox = (rect.width - FIELD.width * scale) / 2;
-    const oy = (rect.height - FIELD.height * scale) / 2;
-    return {
-      x: (event.clientX - rect.left - ox) / scale,
-      y: (event.clientY - rect.top - oy) / scale,
-      button: event.button,
-    };
+    window.addEventListener('keydown', (e) => {
+      if (GAME_KEYS.has(e.code)) e.preventDefault();
+      if (e.repeat) return;
+      const action = KEYMAP[e.code];
+      if (!action) return;
+      this.held.add(action);
+      this.pressed.add(action);
+      this._gesture();
+    });
+    window.addEventListener('keyup', (e) => {
+      const action = KEYMAP[e.code];
+      if (action) this.held.delete(action);
+    });
+    window.addEventListener('blur', () => {
+      this.held.clear();
+      this.walkTarget = null;
+    });
+    canvas.addEventListener('pointerdown', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      this.click = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      this._gesture();
+    });
   }
 
-  window.addEventListener('keydown', (event) => {
-    const key = CODE_TO_KEY.get(event.code);
-    if (!key) return;
-    if (key.kind === 'left') left = true;
-    else if (key.kind === 'right') right = true;
-    else if (key.kind === 'gather') gather = true;
-    else if (key.kind === 'pulse') {
-      if (!event.repeat) actions |= key.action;
-    } else if (key.kind === 'select') {
-      select = Number(event.code.slice(-1)) - 1;
-    }
-    event.preventDefault();
-  });
+  _gesture() {
+    if (this._gestureSeen) return;
+    this._gestureSeen = true;
+    if (this.onFirstGesture) this.onFirstGesture();
+  }
 
-  window.addEventListener('keyup', (event) => {
-    const key = CODE_TO_KEY.get(event.code);
-    if (!key) return;
-    if (key.kind === 'left') left = false;
-    else if (key.kind === 'right') right = false;
-    else if (key.kind === 'gather') gather = false;
-  });
+  isHeld(action) {
+    return this.held.has(action);
+  }
 
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-    gather = false;
-  });
+  // True once per keydown. Call at the end of each fixed step to clear.
+  wasPressed(action) {
+    return this.pressed.has(action);
+  }
 
-  canvas.addEventListener('pointerdown', (event) => {
-    const pt = logicalPoint(event);
-    if (event.button === 2) {
-      actions |= ACTION_SWING;
-      click = pt;
-    } else {
-      click = pt;
-      actions |= ACTION_CONFIRM;
-    }
-  });
+  endStep() {
+    this.pressed.clear();
+    this.click = null;
+  }
 
-  canvas.addEventListener('contextmenu', (event) => {
-    event.preventDefault();
-  });
-
-  return {
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    gatherHeld() {
-      return gather;
-    },
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    takeSelect() {
-      const taken = select;
-      select = null;
-      return taken;
-    },
-    takeClick() {
-      const taken = click;
-      click = null;
-      return taken;
-    },
-  };
+  // Movement axis from keys, -1 / 0 / 1. Pointer walking overrides it.
+  axis() {
+    const left = this.isHeld('MOVE_LEFT') ? 1 : 0;
+    const right = this.isHeld('MOVE_RIGHT') ? 1 : 0;
+    return right - left;
+  }
 }

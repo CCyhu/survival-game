@@ -1,170 +1,159 @@
-// Procedural WebAudio sound engine: zero external audio assets and zero network
-// requests. The AudioContext is created and resumed strictly after the first user
-// gesture (`unlock()`), keeping the title screen silent until interaction.
+// Emberwood Survival — every sound, synthesized, no audio files.
+// One job: the Web Audio graph. The context is created only after the first
+// user gesture (browsers block autoplay before one), and M toggles mute.
 
-export function createAudio() {
-  let ctx = null;
-  let muted = false;
-  let master = null;
-  let crackleGain = null;
-  let crackleTimer = null;
-  let windGain = null;
-  let windStarted = false;
-
-  function ensure() {
-    if (ctx) return ctx;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    ctx = new AC();
-    master = ctx.createGain();
-    master.gain.value = muted ? 0 : 1;
-    master.connect(ctx.destination);
-    return ctx;
+// A tiny synth voice: an oscillator through a gain envelope, or a burst of
+// filtered noise. Nothing here allocates during play except the nodes a
+// one-shot needs, which the browser reclaims when they end.
+export class SoundBank {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.muted = false;
+    this.crackleTimer = null;
+    this.windGain = null;
   }
 
-  function unlock() {
-    const c = ensure();
-    if (!c) return;
-    if (c.state === 'suspended') c.resume();
-    startWind();
+  // Call from the first click or keypress. Safe to call twice.
+  unlock() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    this.ctx = new Ctx();
+    this.master = this.ctx.createGain();
+    this.master.gain.value = this.muted ? 0 : 0.5;
+    this.master.connect(this.ctx.destination);
+    this._startWind();
+    this._startCrackle();
   }
 
-  function tone(freq, dur, type, vol, slideTo) {
-    if (muted || !ctx) return;
-    const c = ctx;
-    const t = c.currentTime;
-    const osc = c.createOscillator();
-    const gain = c.createGain();
-    osc.type = type;
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.value = this.muted ? 0 : 0.5;
+    return this.muted;
+  }
+
+  _tone(freq, dur, type, vol, slideTo) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type || 'sine';
     osc.frequency.setValueAtTime(freq, t);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
-    gain.gain.setValueAtTime(vol, t);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(gain).connect(master);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t + dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(g);
+    g.connect(this.master);
     osc.start(t);
     osc.stop(t + dur + 0.02);
   }
 
-  function noise(dur, vol, filterFreq, filterType = 'lowpass') {
-    if (muted || !ctx) return;
-    const c = ctx;
-    const t = c.currentTime;
-    const len = Math.max(1, Math.floor(c.sampleRate * dur));
-    const buffer = c.createBuffer(1, len, c.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = c.createBufferSource();
-    src.buffer = buffer;
-    const filter = c.createBiquadFilter();
-    filter.type = filterType;
+  _noise(dur, vol, filterFreq, type) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = type || 'lowpass';
     filter.frequency.value = filterFreq;
-    const gain = c.createGain();
-    gain.gain.setValueAtTime(vol, t);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(filter).connect(gain).connect(master);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.master);
     src.start(t);
+    src.stop(t + dur);
   }
 
-  function startWind() {
-    if (windStarted || !ctx) return;
-    windStarted = true;
-    const len = ctx.sampleRate * 2;
-    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < len; i += 1) {
-      last = (last + (Math.random() * 2 - 1) * 0.02) * 0.998;
-      data[i] = last * 3;
-    }
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
+  // Wind: a looped, low-passed noise bed whose gain follows the night.
+  _startWind() {
+    const len = this.ctx.sampleRate * 2;
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
     src.loop = true;
-    const filter = ctx.createBiquadFilter();
+    const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.value = 320;
-    windGain = ctx.createGain();
-    windGain.gain.value = muted ? 0 : 0.032;
-    src.connect(filter).connect(windGain).connect(master);
+    this.windGain = this.ctx.createGain();
+    this.windGain.gain.value = 0.02;
+    src.connect(filter);
+    filter.connect(this.windGain);
+    this.windGain.connect(this.master);
     src.start();
   }
 
-  return {
-    unlock,
-    setMuted(value) {
-      muted = value;
-      if (master) master.gain.value = muted ? 0 : 1;
-      if (windGain) windGain.gain.value = muted ? 0 : 0.032;
-      if (crackleGain) crackleGain.gain.value = muted ? 0 : 0.05;
-    },
-    isMuted() {
-      return muted;
-    },
-    setWind(phase) {
-      if (windGain && !muted) windGain.gain.value = phase === 'night' ? 0.015 : phase === 'dusk' ? 0.025 : 0.035;
-    },
-    chop() {
-      noise(0.09, 0.45, 950);
-      tone(145, 0.08, 'triangle', 0.24, 72);
-    },
-    pickup() {
-      tone(540, 0.08, 'sine', 0.2, 880);
-    },
-    eat() {
-      tone(220, 0.07, 'square', 0.1, 160);
-      setTimeout(() => tone(185, 0.08, 'square', 0.1, 135), 90);
-    },
-    cook() {
-      noise(0.28, 0.22, 3200, 'highpass');
-      setTimeout(() => tone(520, 0.16, 'sine', 0.16, 760), 120);
-    },
-    craft() {
-      tone(680, 0.09, 'triangle', 0.22, 920);
-      setTimeout(() => tone(880, 0.14, 'sine', 0.16, 1140), 75);
-    },
-    trap() {
-      noise(0.1, 0.45, 1800, 'bandpass');
-      tone(210, 0.11, 'sawtooth', 0.22, 85);
-    },
-    swing() {
-      noise(0.14, 0.18, 2400);
-    },
-    hurt() {
-      tone(92, 0.25, 'sawtooth', 0.3, 44);
-      noise(0.14, 0.35, 520);
-    },
-    growl() {
-      tone(72, 0.55, 'sawtooth', 0.15, 55);
-      tone(108, 0.48, 'sawtooth', 0.09, 78);
-    },
-    howl() {
-      tone(620, 1.15, 'sine', 0.09, 370);
-      tone(930, 0.95, 'sine', 0.045, 610);
-    },
-    build() {
-      tone(185, 0.1, 'triangle', 0.28, 120);
-      setTimeout(() => tone(152, 0.12, 'triangle', 0.28, 98), 110);
-    },
-    chime() {
-      [523, 659, 784].forEach((f, i) => setTimeout(() => tone(f, 0.35, 'sine', 0.16), i * 110));
-    },
-    crackle(strength) {
-      if (muted || !ctx) return;
-      const c = ctx;
-      if (!crackleGain) {
-        crackleGain = c.createGain();
-        crackleGain.gain.value = 0.05;
-        crackleGain.connect(master);
-        crackleTimer = setInterval(() => {
-          if (muted || !crackleGain) return;
-          if (Math.random() < 0.5) noise(0.05, 0.12 + Math.random() * 0.18, 3000);
-        }, 140);
-      }
-      crackleGain.gain.value = 0.015 + 0.06 * Math.max(0, Math.min(1, strength));
-    },
-    stopCrackle() {
-      if (crackleTimer) clearInterval(crackleTimer);
-      crackleTimer = null;
-      crackleGain = null;
-    },
-  };
+  setWind(level) {
+    if (this.windGain) this.windGain.gain.setTargetAtTime(0.01 + level * 0.05, this.ctx.currentTime, 0.5);
+  }
+
+  // Fire crackle: random soft pops while any campfire burns, via a timer
+  // that only runs while the game is playing.
+  _startCrackle() {
+    this.crackleTimer = setInterval(() => {
+      if (!this.ctx || this.muted || document.hidden) return;
+      if (Math.random() < 0.6) this._noise(0.05, 0.05 + Math.random() * 0.06, 1800 + Math.random() * 1200, 'bandpass');
+    }, 140);
+  }
+
+  play(name) {
+    if (!this.ctx || this.muted) return;
+    switch (name) {
+      case 'chop': // axe into wood: a thock of noise plus a low knock
+        this._noise(0.07, 0.25, 900);
+        this._tone(140, 0.08, 'triangle', 0.2, 70);
+        break;
+      case 'pickup': // two bright notes, up
+        this._tone(660, 0.07, 'sine', 0.16);
+        setTimeout(() => this._tone(880, 0.09, 'sine', 0.16), 60);
+        break;
+      case 'eat': // a soft munch
+        this._noise(0.09, 0.2, 500);
+        break;
+      case 'cook': // sizzle
+        this._noise(0.35, 0.14, 3200, 'highpass');
+        break;
+      case 'craft': // hammer knock, twice
+        this._tone(220, 0.07, 'square', 0.1, 160);
+        setTimeout(() => this._tone(220, 0.07, 'square', 0.1, 160), 110);
+        break;
+      case 'swing': // whoosh
+        this._noise(0.14, 0.16, 1400, 'bandpass');
+        break;
+      case 'repel': // a yelp as the wolf flees
+        this._tone(700, 0.22, 'sawtooth', 0.1, 240);
+        break;
+      case 'snarl': // low warning growl
+        this._tone(90, 0.35, 'sawtooth', 0.12, 70);
+        break;
+      case 'howl': // a long sine glide, up and falling away
+        this._tone(420, 0.9, 'sine', 0.12, 720);
+        setTimeout(() => this._tone(660, 0.7, 'sine', 0.08, 380), 500);
+        break;
+      case 'hurt': // a hard low hit
+        this._tone(110, 0.25, 'sawtooth', 0.22, 55);
+        this._noise(0.12, 0.18, 600);
+        break;
+      case 'bell': // dawn bell: a struck sine with harmonics
+        this._tone(523, 1.4, 'sine', 0.16);
+        this._tone(784, 1.1, 'sine', 0.07);
+        break;
+      case 'deny': // a dull flat note for "not enough"
+        this._tone(180, 0.16, 'square', 0.08, 150);
+        break;
+      default:
+        break;
+    }
+  }
 }

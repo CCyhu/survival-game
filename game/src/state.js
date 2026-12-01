@@ -1,73 +1,80 @@
-// Explicit finite state machine for screens and day-night phases.
-// Two orthogonal axes, with zero hidden boolean flags:
-//
-//   screens — title / playing / paused / over — controls which DOM overlay is
-//     visible, whether the simulation runs live or in attract mode, and whether
-//     player input is accepted.
-//   phases  — day / dusk / night — controls light levels, campfire urgency,
-//     wolf spawning, and ambient weather.
-//
-// Every screen transition goes through `transition(screen, event)` so invalid
-// transitions are impossible. `?state=<name>` stages any single state directly
-// (title, playing, paused, day, dusk, night, over) for isolated visual inspection.
+// Emberwood Survival — the game's states, as tables, not scattered flags.
+// One job: name every screen and every time-of-day phase the game can be in,
+// the events that move between them, and a ?state= switcher that renders any
+// one of them alone for a visual check.
 
-export const SCREENS = {
-  TITLE: 'title',
-  PLAYING: 'playing',
-  PAUSED: 'paused',
-  OVER: 'over',
-};
-
-export const PHASES = {
-  DAY: 'day',
-  DUSK: 'dusk',
-  NIGHT: 'night',
-};
-
+// Screens. Each has the DOM overlay it shows (null means the canvas alone)
+// and the events it answers. An event not listed for a screen is ignored.
 export const STATE_TABLE = {
-  title: {
-    overlay: 'title',
-    world: 'attract',
-    input: false,
-    on: { confirm: 'playing', clickStart: 'playing' },
-  },
-  playing: {
-    overlay: null,
-    world: 'live',
-    input: true,
-    on: { pause: 'paused', over: 'over', hidden: 'paused' },
-  },
-  paused: {
-    overlay: 'pause',
-    world: 'frozen',
-    input: false,
-    on: { pause: 'playing', confirm: 'playing', clickResume: 'playing', clickRestart: 'title' },
-  },
-  over: {
-    overlay: 'over',
-    world: 'frozen',
-    input: false,
-    on: { confirm: 'playing', clickAgain: 'playing' },
-  },
+  title: { overlay: 'title-screen', events: ['START'] },
+  playing: { overlay: null, events: ['PAUSE', 'DIE'] },
+  paused: { overlay: 'pause-screen', events: ['RESUME', 'RESTART'] },
+  over: { overlay: 'end-screen', events: ['RESTART'] },
 };
 
+// Phases of one day. darkness is 0 in full daylight and 1 at full night.
 export const PHASE_TABLE = {
-  day: { darkness: 0, wolves: false, banner: null },
-  dusk: { darkness: 0.5, wolves: false, banner: 'dusk' },
-  night: { darkness: 1, wolves: true, banner: 'night' },
+  day: { darkness: 0, label: 'Daytime' },
+  dusk: { darkness: 0.55, label: 'Dusk' },
+  night: { darkness: 1, label: 'Night' },
 };
 
-export const DEBUG_STATES = ['title', 'playing', 'paused', 'day', 'dusk', 'night', 'over'];
+// Legal moves: [from, event] -> to. Anything not in the table is a no-op.
+const TRANSITIONS = {
+  'title:START': 'playing',
+  'playing:PAUSE': 'paused',
+  'paused:RESUME': 'playing',
+  'paused:RESTART': 'title',
+  'playing:DIE': 'over',
+  'over:RESTART': 'playing',
+};
 
-/** Return the next screen for `event` from `screen`, or `screen` if no transition applies. */
-export function transition(screen, event) {
-  const row = STATE_TABLE[screen];
-  if (!row) return screen;
-  return row.on[event] || screen;
-}
+export class StateMachine {
+  constructor() {
+    this.screen = 'title';
+    this.phase = 'day';
+    this.phaseT = 0; // seconds into the current phase
+  }
 
-/** Extract a validated `?state=` parameter from a URL search string, or null. */
-export function debugStateFromSearch(search) {
-  const name = new URLSearchParams(search).get('state');
-  return DEBUG_STATES.includes(name) ? name : null;
+  // Returns the new screen, or null when the event does nothing here.
+  transition(event) {
+    const next = TRANSITIONS[`${this.screen}:${event}`];
+    if (!next) return null;
+    this.screen = next;
+    return next;
+  }
+
+  setPhase(phase) {
+    if (!PHASE_TABLE[phase]) return;
+    this.phase = phase;
+    this.phaseT = 0;
+  }
+
+  get darkness() {
+    return PHASE_TABLE[this.phase].darkness;
+  }
+
+  get phaseLabel() {
+    return PHASE_TABLE[this.phase].label;
+  }
+
+  // Debug switcher: ?state=title|playing|paused|day|dusk|night|over renders
+  // that state alone, with mock data, so every state can be eyeballed in one
+  // pass. A screen name sets the screen; a phase name sets the phase and
+  // leaves the screen on playing.
+  applyDebugParam(search) {
+    const want = new URLSearchParams(search).get('state');
+    if (!want) return false;
+    if (STATE_TABLE[want]) {
+      this.screen = want;
+      if (want === 'playing') this.phase = 'day';
+      return true;
+    }
+    if (PHASE_TABLE[want]) {
+      this.screen = 'playing';
+      this.phase = want;
+      return true;
+    }
+    return false;
+  }
 }

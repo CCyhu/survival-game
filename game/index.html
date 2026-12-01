@@ -5,289 +5,290 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Emberwood Survival</title>
 <style>
-  /* Emberwood Survival — DOM overlay styling following better-colors, better-typography,
-     better-layout, better-ui, and better-motion:
-     - Concentric radii: 24px outer card with 24px padding and 12px inner cards/buttons.
-     - Shadows for elevation, border: 1px solid transparent for forced-colors fallback.
-     - Hover styles gated behind @media (hover: hover); press scales to 0.96 over 150ms ease-out.
-     - Staggered entrances (100ms apart, 300ms ease-out, 4px blur, 12px rise) and shorter
-       exits (150ms ease-out, -12px rise), with opacity-only fallback under reduced motion.
-     - Tabular numbers on score/day readouts. */
+  /* Emberwood Survival — the page shell. The canvas holds the game; the DOM
+     holds the title, pause and end screens, so buttons are real buttons:
+     keyboard-reachable, focus-visible, and honest about what they do. */
+
   :root {
-    --text: #f7ead0;
-    --muted: #c9b48f;
-    --accent: #ffb347;
-    --danger: #ff8a7a;
-    --surface: rgba(28, 20, 12, 0.94);
-    --raised: #2c2114;
-    --page: #14100a;
-  }
-  html, body {
-    margin: 0;
-    height: 100%;
-    overflow: hidden;
-    background: var(--page);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-  #game {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    touch-action: none;
-  }
-  #status {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+    --ink: #f7f1e3;
+    --ink-dim: #cfc6ae;
+    --panel: rgba(20, 26, 22, 0.86);
+    --panel-edge: rgba(247, 241, 227, 0.16);
+    --accent: #ffb454;
+    --accent-ink: #241a12;
+    --danger: #ff6b5e;
+    --safe: #7dc98a;
+    --radius-outer: 20px;
+    --radius-inner: 12px;
   }
 
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10160f;
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .stage {
+    position: relative;
+    width: 100%;
+    max-width: 1280px;
+  }
+  .stage canvas {
+    display: block;
+    width: 100% !important;
+    height: auto !important;
+    border-radius: var(--radius-outer);
+    outline: 1px solid oklch(0 0 0 / 0.1);
+    outline-offset: -1px;
+    box-shadow:
+      0 0 0 1px rgba(247, 241, 227, 0.08),
+      0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+
+  /* ---- overlays: one card, concentric radii, shadow ring ---- */
   .overlay {
-    position: fixed;
+    position: absolute;
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(10, 8, 5, 0.34);
-    padding: 20px;
-    box-sizing: border-box;
+    padding: 24px;
+    background: rgba(10, 14, 11, 0.45);
+    border-radius: var(--radius-outer);
     overscroll-behavior: contain;
-    transition: opacity 150ms ease-out;
   }
   .overlay.hidden { display: none; }
 
   .card {
     width: min(560px, 100%);
-    box-sizing: border-box;
-    background: var(--surface);
-    color: var(--text);
-    border: 1px solid rgba(255, 179, 71, 0.16);
-    border-radius: 24px;
-    padding: 24px;
+    padding: 32px;
+    background: var(--panel);
+    border: 1px solid transparent;
+    border-radius: var(--radius-outer);
     box-shadow:
-      0 0 0 1px rgba(0, 0, 0, 0.25),
-      0 8px 24px rgba(0, 0, 0, 0.45),
-      0 20px 48px rgba(0, 0, 0, 0.55);
+      0 0 0 1px rgba(247, 241, 227, 0.1),
+      0 16px 48px rgba(0, 0, 0, 0.5);
     text-align: center;
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
-  .card .eyebrow {
-    margin: 0 0 4px;
-    font-size: 0.75rem;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
   }
   .card h1 {
     margin: 0 0 8px;
-    font-size: 2.75rem;
-    font-weight: 700;
+    font-size: 44px;
     line-height: 1.1;
-    color: var(--accent);
-    letter-spacing: -0.02em;
+    font-weight: 700;
+    letter-spacing: -0.01em;
     text-wrap: balance;
   }
   .card h2 {
     margin: 0 0 8px;
-    font-size: 2.125rem;
+    font-size: 34px;
+    line-height: 1.2;
     font-weight: 700;
-    line-height: 1.15;
-    color: var(--accent);
     letter-spacing: -0.01em;
     text-wrap: balance;
   }
-  .card .tagline {
-    margin: 0 auto 18px;
-    max-width: 44ch;
-    font-size: 1rem;
-    font-weight: 400;
+  .tagline {
+    margin: 0 0 20px;
+    font-size: 18px;
     line-height: 1.5;
-    color: var(--muted);
+    color: var(--ink-dim);
     text-wrap: pretty;
   }
-  .card .stat {
-    margin: 0 0 6px;
-    font-size: 1.25rem;
-    font-weight: 700;
-    line-height: 1.35;
-    font-variant-numeric: tabular-nums;
-  }
-  .card .substat {
-    margin: 0 0 10px;
-    font-size: 0.9375rem;
-    font-weight: 400;
-    line-height: 1.45;
-    color: var(--text);
-    font-variant-numeric: tabular-nums;
-  }
-  .card .cause {
-    margin: 0 0 18px;
-    font-size: 0.9375rem;
-    font-weight: 400;
-    line-height: 1.5;
-    color: var(--danger);
+  .eyebrow {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
   }
 
+  /* Three how-to-play cards: gather, build, survive. Space groups them;
+     the 16px gap between groups is 2x the 8px gap inside one. */
   .howto {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
     margin: 0 0 20px;
-    text-align: start;
+    text-align: left;
   }
-  .howto .tip {
-    background: var(--raised);
-    border: 1px solid transparent;
-    border-radius: 12px;
-    padding: 12px 14px;
-    font-size: 0.875rem;
-    font-weight: 400;
-    line-height: 1.45;
-    color: var(--text);
+  .howto div {
+    padding: 12px;
+    background: rgba(247, 241, 227, 0.06);
+    border-radius: var(--radius-inner);
   }
-  .howto .tip b {
-    color: var(--accent);
-    font-weight: 700;
+  .howto h3 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    line-height: 1.4;
+    font-weight: 600;
   }
-  .howto .tip svg {
-    vertical-align: -3px;
-    margin-inline-end: 6px;
-    color: var(--accent);
+  .howto p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-dim);
   }
 
-  .actions {
+  .controls {
     display: flex;
     flex-wrap: wrap;
+    gap: 6px 14px;
     justify-content: center;
-    gap: 10px;
+    margin: 0 0 20px;
+    font-size: 13px;
+    color: var(--ink-dim);
   }
+  kbd {
+    display: inline-block;
+    min-width: 22px;
+    padding: 2px 6px;
+    border: 1px solid var(--panel-edge);
+    border-bottom-width: 2px;
+    border-radius: 6px;
+    background: rgba(247, 241, 227, 0.08);
+    color: var(--ink);
+    font: 600 12px system-ui, sans-serif;
+    text-align: center;
+  }
+
+  /* ---- buttons: one primary action per view ---- */
   .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    display: inline-block;
+    padding: 12px 28px;
     border: 1px solid transparent;
-    border-radius: 12px;
+    border-radius: 999px;
     background: var(--accent);
-    color: #20180f;
+    color: var(--accent-ink);
+    font: 600 18px/1.3 system-ui, sans-serif;
     cursor: pointer;
-    font-family: inherit;
-    font-size: 1.0625rem;
-    font-weight: 700;
-    line-height: 1;
-    padding: 14px 26px;
-    transition: transform 150ms ease-out, background-color 150ms ease-out, opacity 150ms ease-out;
     -webkit-tap-highlight-color: transparent;
+    transition-property: transform, background-color, opacity;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
   }
   .btn.ghost {
-    background: var(--raised);
-    color: var(--text);
-    border-color: rgba(247, 234, 208, 0.14);
+    background: transparent;
+    color: var(--ink);
+    border-color: var(--panel-edge);
+    margin-inline-start: 8px;
+  }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn:not(:disabled):active { transform: scale(0.96); }
+  .btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
   @media (hover: hover) {
-    .btn:hover { background: #ffc46b; }
-    .btn.ghost:hover { background: #3b2d1b; }
+    .btn:hover { filter: brightness(1.08); }
+    .btn.ghost:hover { background: rgba(247, 241, 227, 0.08); }
   }
-  .btn:not(:disabled):active { transform: scale(0.96); }
-  .btn:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 
   .best {
-    margin: 14px 0 0;
-    font-size: 0.875rem;
-    line-height: 1.4;
-    color: var(--muted);
+    margin: 16px 0 0;
+    font-size: 14px;
+    color: var(--ink-dim);
     font-variant-numeric: tabular-nums;
   }
-
-  .overlay:not(.hidden):not(.exiting) .card { animation: card-in 300ms ease-out both; }
-  .overlay:not(.hidden):not(.exiting) .stagger-1 { animation: rise-in 300ms ease-out 100ms both; }
-  .overlay:not(.hidden):not(.exiting) .stagger-2 { animation: rise-in 300ms ease-out 200ms both; }
-  .overlay:not(.hidden):not(.exiting) .stagger-3 { animation: rise-in 300ms ease-out 300ms both; }
-  .overlay.exiting { opacity: 0; pointer-events: none; }
-  .overlay.exiting .card { animation: card-out 150ms ease-out both; }
-
-  @keyframes card-in {
-    from { opacity: 0; transform: translateY(12px) scale(0.985); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+  .stats {
+    margin: 0 0 20px;
+    font-size: 18px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
   }
-  @keyframes rise-in {
-    from { opacity: 0; filter: blur(4px); transform: translateY(12px); }
-    to { opacity: 1; filter: blur(0); transform: translateY(0); }
-  }
-  @keyframes card-out {
-    from { opacity: 1; filter: blur(0); transform: translateY(0) scale(1); }
-    to { opacity: 0; filter: blur(4px); transform: translateY(-12px) scale(0.99); }
+  .cause { color: var(--danger); }
+  .mute {
+    position: absolute;
+    bottom: 12px;
+    right: 16px;
+    font-size: 12px;
+    color: var(--ink-dim);
+    pointer-events: none;
   }
 
+  /* Screenshots take the settled state: no entrance stagger mid-flight. */
+  html.shot .overlay .card > * { animation: none !important; }
+
+  /* ---- entrance: staggered, 100ms apart, 300ms ease-out ---- */
+  @media (prefers-reduced-motion: no-preference) {
+    .overlay:not(.hidden) .card > * {
+      animation: rise 300ms ease-out both;
+    }
+    .overlay:not(.hidden) .card > *:nth-child(2) { animation-delay: 100ms; }
+    .overlay:not(.hidden) .card > *:nth-child(3) { animation-delay: 200ms; }
+    .overlay:not(.hidden) .card > *:nth-child(4) { animation-delay: 300ms; }
+    .overlay:not(.hidden) .card > *:nth-child(5) { animation-delay: 400ms; }
+    @keyframes rise {
+      from { opacity: 0; filter: blur(4px); transform: translateY(12px); }
+      to { opacity: 1; filter: blur(0); transform: translateY(0); }
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
-    .overlay:not(.hidden):not(.exiting) .card,
-    .overlay:not(.hidden):not(.exiting) .stagger-1,
-    .overlay:not(.hidden):not(.exiting) .stagger-2,
-    .overlay:not(.hidden):not(.exiting) .stagger-3 { animation: fade-in 150ms ease-out both; }
-    .overlay.exiting .card { animation: fade-out 150ms ease-out both; }
-    .btn { transition: opacity 150ms ease-out, background-color 150ms ease-out; }
+    .overlay:not(.hidden) .card > * { animation: fadein 200ms ease-out both; }
+    @keyframes fadein { from { opacity: 0; } to { opacity: 1; } }
   }
-  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
-  @keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
-
-  [data-shot] .overlay:not(.hidden) .card,
-  [data-shot] .overlay:not(.hidden) .stagger-1,
-  [data-shot] .overlay:not(.hidden) .stagger-2,
-  [data-shot] .overlay:not(.hidden) .stagger-3 { animation: none; }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Emberwood Survival: gather wood, stone and berries by day, craft fires, walls and traps before dusk, and fend off wolves at night"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
+  <div class="stage">
+    <canvas id="game" width="1280" height="720"></canvas>
+    <div class="mute" id="mute-badge">Sound on (M)</div>
 
-<div class="overlay" id="overlay-title">
-  <div class="card" role="dialog" aria-label="Emberwood Survival">
-    <p class="eyebrow">Wilderness Survival</p>
-    <h1>Emberwood</h1>
-    <p class="tagline stagger-1">Forage an autumn forest by day, raise campfires, palisades and spike traps by dusk, and survive the wolf packs at night.</p>
-    <div class="howto stagger-2">
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 14V6M8 6L4 10M8 6l4 4"/></svg><b>Move</b> A / D, Arrows, or click</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 13L13 3M13 3h-5M13 3v5"/></svg><b>Gather</b> hold E near trees &amp; rocks</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2c2 3 3 5 3 7a3 3 0 11-6 0c0-2 1-4 3-7z"/></svg><b>Build</b> B fire · Q wall · R trap · U axe</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="6"/><path d="M8 5v3l2 2"/></svg><b>Survive</b> Space swing · Enter eat · C roast</div>
+    <div class="overlay" id="title-screen">
+      <div class="card">
+        <p class="eyebrow">A survival game</p>
+        <h1>Emberwood Survival</h1>
+        <p class="tagline">One clearing, one axe, ninety seconds a day. Gather before dark, keep the fire lit, and do not let the wolves in.</p>
+        <div class="howto">
+          <div><h3>Gather</h3><p>Chop oak and pine, crack stone, pick berries. Everything regrows at dawn.</p></div>
+          <div><h3>Build</h3><p>Fire, walls, spike traps, torches. Roast the meat a repelled wolf drops.</p></div>
+          <div><h3>Survive</h3><p>Night drains your warmth. Swing during a wolf's “!” to parry it away.</p></div>
+        </div>
+        <div class="controls">
+          <span><kbd>A</kbd><kbd>D</kbd> move</span>
+          <span><kbd>E</kbd> gather</span>
+          <span><kbd>Space</kbd> swing</span>
+          <span><kbd>B</kbd> fire</span>
+          <span><kbd>Q</kbd> wall</span>
+          <span><kbd>R</kbd> trap</span>
+          <span><kbd>T</kbd> torch</span>
+          <span><kbd>C</kbd> roast</span>
+          <span><kbd>U</kbd> axe II</span>
+          <span><kbd>P</kbd> pause</span>
+        </div>
+        <button class="btn" id="start-btn" type="button">Start surviving</button>
+        <p class="best" id="best-score"></p>
+      </div>
     </div>
-    <div class="actions stagger-3">
-      <button class="btn" id="btn-start" type="button">Start surviving</button>
-      <button class="btn ghost" id="btn-mute" type="button">Sound: On</button>
+
+    <div class="overlay hidden" id="pause-screen" aria-hidden="true">
+      <div class="card">
+        <p class="eyebrow">Paused</p>
+        <h2>Take a breath.</h2>
+        <p class="tagline">The wolves wait. The fire does not go out while you are gone.</p>
+        <button class="btn" id="resume-btn" type="button">Resume</button>
+        <button class="btn ghost" id="restart-btn" type="button">Restart</button>
+      </div>
     </div>
-    <p class="best" id="best-line"></p>
+
+    <div class="overlay hidden" id="end-screen" aria-hidden="true">
+      <div class="card">
+        <p class="eyebrow cause" id="end-cause">Taken by the wolves</p>
+        <h2>The forest kept you.</h2>
+        <p class="stats" id="end-stats"></p>
+        <button class="btn" id="again-btn" type="button">Survive again</button>
+        <button class="btn ghost" id="title-btn" type="button">Title</button>
+      </div>
+    </div>
   </div>
-</div>
-
-<div class="overlay hidden" id="overlay-pause">
-  <div class="card" role="dialog" aria-label="Paused">
-    <h2>Paused</h2>
-    <p class="tagline">The autumn woods hold their breath.</p>
-    <div class="actions">
-      <button class="btn" id="btn-resume" type="button">Resume</button>
-      <button class="btn ghost" id="btn-restart" type="button">Title screen</button>
-    </div>
-  </div>
-</div>
-
-<div class="overlay hidden" id="overlay-over">
-  <div class="card" role="dialog" aria-label="Game over">
-    <h2>Night fell</h2>
-    <p class="stat" id="over-days"></p>
-    <p class="stat" id="over-score"></p>
-    <p class="substat" id="over-summary"></p>
-    <p class="cause" id="over-cause"></p>
-    <div class="actions">
-      <button class="btn" id="btn-again" type="button">Survive again</button>
-    </div>
-  </div>
-</div>
-
-<script type="module" src="./src/main.js"></script>
+  <script type="module" src="./src/main.js"></script>
 </body>
 </html>

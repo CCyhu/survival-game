@@ -1,170 +1,104 @@
-// Emberwood Survival — tuning constants, semantic colour tokens and type scale.
-// The viewport is a 1280x720 logical frame looking into a wider 2400px clearing
-// via a smooth look-ahead camera, so danger approaching from the forest edges
-// reads both on the horizon and on the radar.
-//
-// Colours are semantic tokens, not raw literals: every role (sky phase, need bar,
-// danger alert, surface, ink) maps to a single token shared by the renderer and
-// DOM overlays. All text on dark panels (#20180f) passes 4.5:1 contrast, and
-// survival meters place labels and tabular numbers outside their coloured fills.
+// Emberwood Survival — tuning, semantic color tokens and the type scale.
+// One job: every number the rest of the game reads, in one place, so a balance
+// change is one edit here and never a hunt through the render code.
 
-export const FIELD = { width: 1280, height: 720, groundY: 590 };
+// The world is a 2400px-wide autumn forest seen through a 1280x720 window.
+// A smooth look-ahead camera keeps the danger on screen before it arrives.
+export const WORLD = {
+  width: 2400,
+  groundY: 620,
+  viewW: 1280,
+  viewH: 720,
+};
 
-export const WORLD = { width: 2400, margin: 56, centerX: 1200 };
+// One full day is 90 seconds: 50 of daylight, 10 of dusk, 30 of night.
+export const DAY = { day: 50, dusk: 10, night: 30, total: 90 };
 
-/** The simulation's fixed step, in seconds: 60 updates a second regardless of display rate. */
-export const STEP = 1 / 60;
+// Semantic color tokens. Components reference these roles, never raw hues.
+// Measured pairs on the dark HUD panel (#141a16 at 0.82 alpha over the world):
+//   ink 14.71:1, inkDim 8.68:1, accent 9.83:1, danger 7.65:1 — all pass 4.5:1.
+export const TOKENS = {
+  ink: '#f7f1e3',
+  inkDim: '#cfc6ae',
+  panel: 'rgba(20, 26, 22, 0.82)',
+  panelEdge: 'rgba(247, 241, 227, 0.16)',
+  health: '#e5484d',
+  hunger: '#f2b705',
+  warmth: '#ff7a3d',
+  accent: '#ffb454',
+  danger: '#ff6b5e',
+  safe: '#7dc98a',
+  // Sky ramps, one per phase; render.js cross-fades between the three layers.
+  skyDayTop: '#8ec8e4',
+  skyDayBot: '#ffe9c4',
+  skyDuskTop: '#5a4a7a',
+  skyDuskBot: '#f2a35e',
+  skyNightTop: '#0a1526',
+  skyNightBot: '#1b2f4a',
+  leafA: '#e07840',
+  leafB: '#d9a441',
+  pine: '#2c4a34',
+  pineFar: '#3c5c46',
+  oakCrown: '#c96a2e',
+  oakTrunk: '#6b4a2f',
+  rock: '#8d8d94',
+};
 
-/** Canvas buffer scaling is capped at 2x to keep high-DPI rendering crisp and fast. */
-export const DPR_MAX = 2;
+// Type scale: one size per role, each with its line-height and weight.
+// Headings at 24px+ take letter-spacing -0.01em; uppercase labels at 14px or
+// smaller take 0.05em. Changing values use tabular-nums so digits never shift.
+export const TYPE = {
+  display: { size: 44, height: 1.1, weight: 700 },
+  title: { size: 34, height: 1.2, weight: 700 },
+  section: { size: 22, height: 1.3, weight: 600 },
+  body: { size: 18, height: 1.5, weight: 400 },
+  caption: { size: 14, height: 1.4, weight: 400 },
+  tiny: { size: 12, height: 1.4, weight: 600 },
+};
 
-/** One full day: 42 s of daylight, 8 s of dusk, then 22 s of night. */
-export const DAY = { daySeconds: 42, duskSeconds: 8, nightSeconds: 22 };
-export const DAY_LENGTH = DAY.daySeconds + DAY.duskSeconds + DAY.nightSeconds;
+// Crafting and building costs. Every craft spends one resource to save another:
+// wood keeps you warm, stone holds the fire, meat costs a fight but feeds you.
+export const COSTS = {
+  fire: { wood: 5, stone: 3 },
+  wall: { wood: 4 },
+  trap: { wood: 3, stone: 2 },
+  torch: { wood: 1 },
+  axe2: { wood: 6, stone: 4 },
+};
 
-export const PLAYER = {
-  radius: 26,
-  speed: 305,
-  swingRange: 92,
-  swingCooldown: 0.48,
-  gatherRange: 88,
-  gatherTime: 0.36,
-  upgradedGatherTime: 0.24,
-  invulnerable: 0.9,
-  maxHealth: 100,
-  maxHunger: 100,
-  maxWarmth: 100,
+// The three wolves. Each reads differently on screen: size, speed, color, gait.
+// Timber is the baseline, prowler is fast and frail, alpha is slow, huge, and
+// the only one that lunges straight through firelight.
+export const WOLF_TYPES = {
+  timber: { hp: 3, speed: 92, bite: 12, scale: 1.0, fur: '#5d6068', belly: '#8a8d94', pace: 2.6 },
+  prowler: { hp: 2, speed: 138, bite: 9, scale: 0.82, fur: '#3f444e', belly: '#6d727e', pace: 1.8 },
+  alpha: { hp: 6, speed: 78, bite: 22, scale: 1.35, fur: '#2e2a33', belly: '#57505e', pace: 3.4 },
 };
 
 export const NEEDS = {
-  hungerDrain: 0.56,
-  starveDamage: 2.5,
-  warmthDrainDay: 0.1,
-  warmthDrainNight: 2.6,
-  warmthGainFire: 20,
-  warmthGainTorch: 5.5,
-  freezeDamage: 2.0,
-  berryHunger: 28,
-  berryHealth: 6,
-  rawMeatHunger: 18,
-  rawMeatHealth: 2,
-  roastMeatHunger: 54,
-  roastMeatHealth: 22,
-  regenHungerAbove: 68,
-  regenPerSecond: 1.6,
+  hungerDrain: 0.55, // per second
+  warmthNightDrain: 1.05, // per second at night, away from fire
+  warmthFarNightDrain: 1.45, // per second at night and far from any fire
+  warmthNearFire: 2.6, // per second regained inside a fire's glow
+  warmthDayRegen: 1.0,
+  warmthTorchDrain: 0.3, // per second at night while a torch burns
+  healthStarve: 2.0, // per second while hunger is 0
+  healthFreeze: 1.5, // per second while warmth is 0
+  healthRegen: 0.8, // per second while fed and warm
 };
 
-export const NODES = {
-  oak: { hp: 3, yield: 3, resource: 'wood', label: 'Wood' },
-  pine: { hp: 2, yield: 2, resource: 'wood', label: 'Wood' },
-  rock: { hp: 3, yield: 2, resource: 'stone', label: 'Stone' },
-  bush: { hp: 1, yield: 2, resource: 'berries', label: 'Berries' },
+export const PLAYER = {
+  speed: 250,
+  swingCooldown: 0.45,
+  swingCooldownAxe2: 0.28,
+  swingRange: 96,
+  swingArc: 1.9, // radians, centred on facing
+  gatherRange: 78,
+  chopTime: 0.35, // seconds per hit on a node
+  chopTimeAxe2: 0.22,
+  torchSeconds: 20,
+  fireRadius: 225,
+  torchRadius: 165,
 };
 
-export const BUILD = {
-  campfire: { wood: 4, stone: 2, max: 4, lightRadius: 235, burnSeconds: 56, stokeSeconds: 28 },
-  wall: { wood: 4, max: 6, hp: 4 },
-  trap: { wood: 2, stone: 2, max: 4, uses: 2, damage: 2, stun: 1.8 },
-  upgrade: { wood: 4, stone: 4 },
-};
-
-export const TORCH = { wood: 1, seconds: 16, lightRadius: 165 };
-
-export const WOLF = {
-  maxCount: 8,
-  speedPerNight: 8,
-  biteCooldown: 1.15,
-  telegraphTime: 0.6,
-  variants: {
-    timber: { hp: 2, speed: 106, bite: 12, score: 25, scale: 1.0 },
-    alpha: { hp: 4, speed: 96, bite: 18, score: 45, scale: 1.24 },
-    prowler: { hp: 2, speed: 138, bite: 10, score: 35, scale: 0.9 },
-  },
-};
-
-export const SCORE = { perDay: 120, perGather: 3, perBuild: 15, perCook: 20, perUpgrade: 60 };
-
-/** Pre-allocated pool sizes: nothing in the inner loop allocates on the heap. */
-export const POOLS = { wolves: 8, particles: 200, floats: 28, fires: 4, walls: 6, traps: 4 };
-
-/** Weather particles share the main pool: autumn leaves by day, fireflies and mist at night. */
-export const WEATHER = {
-  leafEvery: 0.55,
-  fireflyCount: 18,
-  fireflyEvery: 0.35,
-};
-
-export const BEST_KEY = 'emberwood-survival-best';
-
-/**
- * Semantic colour tokens. `sky` defines day/dusk/night gradients; `need` defines
- * the three survival meters; `danger` is reserved for threats and critical alerts;
- * `text` and `surface` govern the HUD and modal panels.
- */
-export const TOKENS = {
-  sky: {
-    day: { top: '#5fa8d3', bottom: '#d8eed9' },
-    dusk: { top: '#6d4c7d', bottom: '#f29f58' },
-    night: { top: '#091322', bottom: '#182c46' },
-  },
-  sun: '#ffd873',
-  moon: '#f4f1de',
-  mountainFar: '#4c6756',
-  hillFar: '#4f7044',
-  hillNear: '#35502d',
-  pine: '#243d29',
-  ground: '#523722',
-  groundDeep: '#3a2616',
-  groundTop: '#6c8b3f',
-  nightShade: '#0b1628',
-  treeTrunk: '#563922',
-  treeBark: '#3f2816',
-  treeCanopy: ['#c97828', '#df9b36', '#749442', '#b55226'],
-  pineCanopy: '#2a4d32',
-  rock: '#8d939c',
-  rockLight: '#aeb4bd',
-  rockDark: '#5e646e',
-  bush: '#3f6e34',
-  bushLight: '#568c46',
-  berry: '#df4848',
-  playerCloak: '#b9782c',
-  playerCloakDark: '#8b541a',
-  playerHood: '#724418',
-  playerScarf: '#d65c3b',
-  playerSkin: '#ebb98a',
-  axe: '#cfd5de',
-  axeUpgraded: '#ffd66b',
-  axeHandle: '#6b4a2f',
-  wolf: '#6e7582',
-  wolfDark: '#474e59',
-  wolfAlpha: '#3d414a',
-  wolfProwler: '#535a68',
-  wolfEye: '#ff5a4e',
-  fireCore: '#fff0a6',
-  fireMid: '#ff9234',
-  fireEdge: '#e6471c',
-  ember: '#ffb347',
-  text: { primary: '#f7ead0', muted: '#c9b48f' },
-  surface: { panel: 'rgba(22, 16, 10, 0.80)', card: '#20180f', raised: '#2c2114' },
-  accent: '#ffb347',
-  good: '#7ad67e',
-  need: { health: '#e84a3d', hunger: '#ff9f2e', warmth: '#5bc0be' },
-  danger: '#ff8a7a',
-  outline: 'rgba(20, 14, 6, 0.92)',
-};
-
-/** Type scale: one size, weight and unitless line-height per semantic role. */
-export const TYPE = {
-  title: { size: 44, weight: 700, height: 1.1 },
-  heading: { size: 34, weight: 700, height: 1.15 },
-  hudLarge: { size: 20, weight: 700, height: 1.2 },
-  hud: { size: 17, weight: 700, height: 1.3 },
-  body: { size: 16, weight: 400, height: 1.5 },
-  small: { size: 13, weight: 400, height: 1.45 },
-  caption: { size: 11, weight: 600, height: 1.35 },
-  float: { size: 18, weight: 700, height: 1.3 },
-  meterLabel: { size: 14, weight: 700, height: 1.3 },
-  meterValue: { size: 14, weight: 700, height: 1.3 },
-};
-
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+export const SCORE = { perDay: 100, perRepel: 25, perRoast: 10, perGather: 2 };

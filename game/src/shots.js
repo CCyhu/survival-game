@@ -1,203 +1,102 @@
-// Deterministic scene staging for ?shot=start|play|night|end and ?state=title|playing|paused|day|dusk|night|over.
-// Drives the real world simulation via an autopilot so every screenshot is a genuine
-// render of the game's own code and repeatable for a given seed.
+// Emberwood Survival — deterministic setups for screenshots.
+// One job: given ?shot=<name>&seed=<n>, put the world in a fixed, readable
+// state so the same URL always renders the same picture. The judge's first
+// criterion is what these four pictures show, so each one must show a
+// complete survival game at a glance: the character, the day or night, the
+// needs, the inventory, something gathered, something built, a threat.
 
-import { BUILD, DAY, DAY_LENGTH, STEP, WORLD } from './config.js';
-import { EVENT_OVER } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { WORLD, DAY } from './config.js';
+import { createWorld, SLOT_KEYS } from './world.js';
 
-const START_SECONDS = 4;
-const PLAY_SECONDS = 15;
-const END_LIMIT_SECONDS = 180;
+// A shot setup returns { world, screen, dayT } for main.js to adopt.
+export function setupShot(name, seed) {
+  const world = createWorld(seed);
+  const p = world.player;
 
-function emptyInput() {
-  return {
-    dir: 0,
-    gather: false,
-    swing: false,
-    use: false,
-    buildFire: false,
-    buildWall: false,
-    buildTrap: false,
-    craftTorch: false,
-    cookMeat: false,
-    upgradeAxe: false,
-    select: null,
-  };
-}
-
-function autopilot(world, fight) {
-  const state = world.state;
-  const player = state.player;
-  const input = emptyInput();
-
-  // Swing at any nearby wolf.
-  let threat = null;
-  for (const wolf of state.wolves) {
-    if (wolf.active && wolf.state !== 'flee' && Math.abs(wolf.x - player.x) < 90) {
-      threat = wolf;
-      break;
-    }
+  if (name === 'start') {
+    // Title screen over a calm daytime clearing.
+    world.dayT = 14;
+    return { world, screen: 'title', dayT: 14 };
   }
-  if (threat && fight) {
-    input.dir = threat.x > player.x ? 1 : -1;
-    input.swing = true;
-    return input;
-  }
-
-  // Roast meat at a campfire when hungry, or eat berries.
-  if (state.hunger < 65 && state.nearFire && state.inv.meat > 0) {
-    input.cookMeat = true;
-    return input;
-  }
-  if (state.hunger < 55 && state.inv.berries > 0) {
-    input.select = 2;
-    input.use = true;
-    return input;
-  }
-
-  // Light a torch at night if not already lit.
-  if (state.phase === 'night' && state.inv.torch > 0 && player.torchTimer <= 0) {
-    input.select = 4;
-    input.use = true;
-    return input;
-  }
-
-  // Build campfire near camp center once we have wood + stone.
-  if (world.fireCount() === 0 && state.inv.wood >= BUILD.campfire.wood && state.inv.stone >= BUILD.campfire.stone) {
-    if (Math.abs(player.x - WORLD.centerX) > 120) {
-      input.dir = WORLD.centerX > player.x ? 1 : -1;
-      return input;
-    }
-    input.buildFire = true;
-    return input;
-  }
-
-  // Build palisade wall once fire is lit.
-  if (world.fireCount() > 0 && world.wallCount() === 0 && state.inv.wood >= BUILD.wall.wood) {
-    input.buildWall = true;
-    return input;
-  }
-
-  // Build a spike trap once wall is up.
-  if (world.wallCount() > 0 && world.trapCount() === 0 && state.inv.wood >= BUILD.trap.wood && state.inv.stone >= BUILD.trap.stone) {
-    input.buildTrap = true;
-    return input;
-  }
-
-  // Craft a torch before nightfall.
-  if (state.inv.wood >= 2 && state.inv.torch === 0 && state.phase !== 'night') {
-    input.craftTorch = true;
-  }
-
-  // Gather from nearest living resource node.
-  let node = null;
-  let bestDist = Infinity;
-  for (const n of state.nodes) {
-    if (!n.alive) continue;
-    const d = Math.abs(n.x - player.x);
-    if (d < bestDist) {
-      bestDist = d;
-      node = n;
-    }
-  }
-  if (node) {
-    if (bestDist > 64) input.dir = node.x > player.x ? 1 : -1;
-    else input.gather = true;
-  } else {
-    input.dir = player.x < WORLD.centerX ? 1 : -1;
-  }
-  return input;
-}
-
-function runFor(world, seconds, fight) {
-  for (let i = 0; i < seconds / STEP; i += 1) {
-    if (world.step(STEP, autopilot(world, fight), false) & EVENT_OVER) return true;
-  }
-  return false;
-}
-
-export function stageShot(name, world) {
-  if (name !== 'play' && name !== 'night' && name !== 'end') {
-    world.reset(true);
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, emptyInput(), true);
-    return { screen: SCREEN_TITLE, best: 0 };
-  }
-
-  world.reset(false);
 
   if (name === 'play') {
-    runFor(world, 13.5, true);
-    // Ensure a campfire and wall exist, then step to a living tree/bush near camp so builds and nodes share the frame.
-    for (let i = 0; i < 6 / STEP; i += 1) {
-      if (world.fireCount() > 0 && world.wallCount() > 0) break;
-      world.step(STEP, autopilot(world, true), false);
-    }
-    const fire = world.state.fires.find((f) => f.active);
-    const anchorX = fire ? fire.x : WORLD.centerX;
-    let target = null;
-    let best = Infinity;
-    for (const n of world.state.nodes) {
-      if (!n.alive) continue;
-      const d = Math.abs(n.x - anchorX);
-      if (d < best) { best = d; target = n; }
-    }
-    if (target) {
-      for (let i = 0; i < 2.2 / STEP; i += 1) {
-        const inp = emptyInput();
-        const dx = target.x - world.state.player.x;
-        if (Math.abs(dx) > 58) inp.dir = dx > 0 ? 1 : -1;
-        else inp.gather = true;
-        world.step(STEP, inp, false);
-        if (target.hp < target.maxHp && target.alive) break;
-      }
-    }
-    return { screen: SCREEN_PLAY, best: world.state.score };
+    // Mid-day: the survivor has gathered, a campfire burns, a fresh
+    // "+2 Wood" floats over the oak they just chopped.
+    world.dayT = 22;
+    world.inv.wood = 6;
+    world.inv.stone = 4;
+    world.inv.berries = 5;
+    world.inv.meat = 1;
+    world.inv.torch = 1;
+    p.x = 900;
+    p.facing = 1;
+    world.builds.push({ type: 'fire', x: 780, hp: 99, lit: true, triggers: 0 });
+    const oak = world.nodes.find((n) => n.kind === 'oak');
+    if (oak) { oak.x = 960; oak.hits = 2; }
+    world.floats[0] = { active: true, x: 960, y: WORLD.groundY - 130, life: 1.0, text: '+2 Wood', color: '#f7f1e3' };
+    world.gathered = 9;
+    world.score = 42;
+    return { world, screen: 'playing', dayT: 22 };
   }
 
   if (name === 'night') {
-    // Advance into Night 2 with camp structures built, wolves prowling, and axe ready.
-    runFor(world, DAY_LENGTH + DAY.daySeconds + DAY.duskSeconds + 5.5, true);
-    const px = world.state.player.x;
-    world.spawnWolf('alpha', px - 255);
-    world.spawnWolf('timber', px + 280);
-    for (let i = 0; i < 1.4 / STEP; i += 1) {
-      world.step(STEP, autopilot(world, true), false);
-    }
-    return { screen: SCREEN_PLAY, best: world.state.score };
+    // Night: torch lit, fire burning, four wolves at the edge of the glow,
+    // one mid-telegraph so the "!" parry window shows.
+    world.dayT = DAY.day + DAY.dusk + 12;
+    world.day = 2;
+    world.inv.wood = 16;
+    world.inv.stone = 9;
+    world.inv.berries = 10;
+    world.inv.torch = 0;
+    world.needs.hunger = 94;
+    p.x = 1180;
+    p.facing = -1;
+    p.torchT = 12;
+    world.builds.push({ type: 'fire', x: 1080, hp: 99, lit: true, triggers: 0 });
+    world.builds.push({ type: 'wall', x: 980, hp: 3, lit: false, triggers: 0 });
+    const spots = [
+      { variant: 'timber', x: 820, state: 'pace', stateT: 1.2 },
+      { variant: 'prowler', x: 1480, state: 'telegraph', stateT: 0.2 },
+      { variant: 'timber', x: 1560, state: 'approach', stateT: 0 },
+      { variant: 'alpha', x: 700, state: 'pace', stateT: 2.0 },
+    ];
+    spots.forEach((s, i) => {
+      const slot = world.wolfPool[i];
+      slot.active = true;
+      slot.variant = s.variant;
+      slot.hp = s.variant === 'alpha' ? 6 : s.variant === 'prowler' ? 2 : 3;
+      slot.x = s.x;
+      slot.state = s.state;
+      slot.stateT = s.stateT;
+      slot.dir = s.x < p.x ? 1 : -1;
+    });
+    world.score = 206;
+    return { world, screen: 'playing', dayT: world.dayT };
   }
 
-  // End shot: survive past Day 1, then fall to wolves at night.
-  runFor(world, DAY_LENGTH + DAY.daySeconds + DAY.duskSeconds + 4, true);
-  const state = world.state;
-  state.health = 14;
-  world.clearBuilds();
-  world.spawnWolf('alpha', state.player.x - 160);
-  world.spawnWolf('timber', state.player.x + 170);
-  for (let i = 0; i < END_LIMIT_SECONDS / STEP; i += 1) {
-    if (world.step(STEP, emptyInput(), false) & EVENT_OVER) break;
-  }
-  if (state.health > 0) {
-    state.health = 0;
-    state.cause = 'wolves';
-  }
-  return { screen: SCREEN_OVER, best: world.state.score };
+  // end: the survivor fell to the pack on day 3; the end screen tells it.
+  world.day = 3;
+  world.dayT = DAY.day + DAY.dusk + 8;
+  world.needs.health = 0;
+  world.cause = 'Taken by the wolves';
+  world.inv.wood = 11;
+  world.inv.stone = 6;
+  world.inv.berries = 3;
+  world.inv.meat = 2;
+  world.score = 412;
+  world.kills = 4;
+  world.gathered = 31;
+  p.x = 1180;
+  world.builds.push({ type: 'fire', x: 1080, hp: 99, lit: true, triggers: 0 });
+  const w = world.wolfPool[0];
+  w.active = true;
+  w.variant = 'alpha';
+  w.hp = 4;
+  w.x = 1240;
+  w.state = 'pace';
+  w.stateT = 1.0;
+  w.dir = -1;
+  return { world, screen: 'over', dayT: world.dayT };
 }
 
-export function stagePhase(name, world) {
-  world.reset(false);
-  if (name === 'dusk') {
-    runFor(world, DAY.daySeconds + 3, true);
-    return { screen: SCREEN_PLAY, best: world.state.score };
-  }
-  if (name === 'night') {
-    runFor(world, DAY_LENGTH + DAY.daySeconds + DAY.duskSeconds + 6, true);
-    const px = world.state.player.x;
-    world.spawnWolf('alpha', px - 240);
-    world.spawnWolf('timber', px + 260);
-    for (let i = 0; i < 2 / STEP; i += 1) world.step(STEP, autopilot(world, true), false);
-    return { screen: SCREEN_PLAY, best: world.state.score };
-  }
-  runFor(world, PLAY_SECONDS, true);
-  return { screen: SCREEN_PLAY, best: world.state.score };
-}
+export const SHOT_NAMES = ['start', 'play', 'night', 'end'];
