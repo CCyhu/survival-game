@@ -5,105 +5,236 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Emberwood Survival</title>
 <style>
-  /* Emberwood Survival — page chrome and the title / pause / game-over cards.
-     Colours are the same semantic tokens as game/src/config.js, as CSS variables:
-     --text for ink, --muted for secondary ink, --accent for the one warm highlight,
-     --surface for panels. Measured on the card: primary text 14.71:1, muted 8.68:1,
-     accent 9.83:1 — all pass 4.5:1.
-     Finish follows better-ui (concentric radii, shadow rings, hover only behind
-     @media (hover: hover)) and better-motion (press 0.96 over 150ms ease-out,
-     entrances staggered 100ms, exits shorter than enters, reduced-motion falls back
-     to an opacity cross-fade). */
+  /* Emberwood Survival — DOM overlay styling following better-colors, better-typography,
+     better-layout, better-ui, and better-motion:
+     - Concentric radii: 24px outer card with 24px padding and 12px inner cards/buttons.
+     - Shadows for elevation, border: 1px solid transparent for forced-colors fallback.
+     - Hover styles gated behind @media (hover: hover); press scales to 0.96 over 150ms ease-out.
+     - Staggered entrances (100ms apart, 300ms ease-out, 4px blur, 12px rise) and shorter
+       exits (150ms ease-out, -12px rise), with opacity-only fallback under reduced motion.
+     - Tabular numbers on score/day readouts. */
   :root {
     --text: #f7ead0;
     --muted: #c9b48f;
     --accent: #ffb347;
-    --surface: #20180f;
-    --raised: #2a2013;
+    --danger: #ff8a7a;
+    --surface: rgba(28, 20, 12, 0.94);
+    --raised: #2c2114;
     --page: #14100a;
   }
-  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--page); }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--page);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  #game {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+  }
+  #status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 
   .overlay {
-    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    background: rgba(12, 9, 5, 0.45); padding: 20px; box-sizing: border-box;
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 8, 5, 0.34);
+    padding: 20px;
+    box-sizing: border-box;
     overscroll-behavior: contain;
+    transition: opacity 150ms ease-out;
   }
   .overlay.hidden { display: none; }
 
   .card {
-    width: min(560px, 100%); box-sizing: border-box;
-    background: var(--surface); color: var(--text);
-    border: 1px solid transparent; border-radius: 20px; padding: 28px 28px 24px;
+    width: min(560px, 100%);
+    box-sizing: border-box;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid rgba(255, 179, 71, 0.16);
+    border-radius: 24px;
+    padding: 24px;
     box-shadow:
-      0 0 0 1px rgba(0, 0, 0, 0.06),
-      0 1px 2px -1px rgba(0, 0, 0, 0.06),
-      0 12px 32px rgba(0, 0, 0, 0.45);
+      0 0 0 1px rgba(0, 0, 0, 0.25),
+      0 8px 24px rgba(0, 0, 0, 0.45),
+      0 20px 48px rgba(0, 0, 0, 0.55);
     text-align: center;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .card .eyebrow {
+    margin: 0 0 4px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
   }
   .card h1 {
-    margin: 0 0 6px; font: 700 44px/1.1 system-ui, -apple-system, "Segoe UI", sans-serif;
-    color: var(--accent); letter-spacing: -0.01em; text-wrap: balance;
+    margin: 0 0 8px;
+    font-size: 2.75rem;
+    font-weight: 700;
+    line-height: 1.1;
+    color: var(--accent);
+    letter-spacing: -0.02em;
+    text-wrap: balance;
   }
-  .card h2 { margin: 0 0 6px; font: 700 34px/1.15 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--accent); letter-spacing: -0.01em; text-wrap: balance; }
-  .card .tagline { margin: 0 0 18px; font: 400 17px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--muted); text-wrap: pretty; }
-  .card .stat { margin: 0 0 6px; font: 700 20px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  .card .cause { margin: 0 0 18px; font: 400 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--muted); }
+  .card h2 {
+    margin: 0 0 8px;
+    font-size: 2.125rem;
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--accent);
+    letter-spacing: -0.01em;
+    text-wrap: balance;
+  }
+  .card .tagline {
+    margin: 0 auto 18px;
+    max-width: 44ch;
+    font-size: 1rem;
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+  .card .stat {
+    margin: 0 0 6px;
+    font-size: 1.25rem;
+    font-weight: 700;
+    line-height: 1.35;
+    font-variant-numeric: tabular-nums;
+  }
+  .card .substat {
+    margin: 0 0 10px;
+    font-size: 0.9375rem;
+    font-weight: 400;
+    line-height: 1.45;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .card .cause {
+    margin: 0 0 18px;
+    font-size: 0.9375rem;
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--danger);
+  }
 
   .howto {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0 0 20px; text-align: left;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin: 0 0 20px;
+    text-align: start;
   }
   .howto .tip {
-    background: var(--raised); border: 1px solid transparent; border-radius: 13px; padding: 12px 14px;
-    font: 400 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text);
+    background: var(--raised);
+    border: 1px solid transparent;
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 0.875rem;
+    font-weight: 400;
+    line-height: 1.45;
+    color: var(--text);
   }
-  .howto .tip b { color: var(--accent); }
-  .howto .tip svg { vertical-align: -3px; margin-right: 6px; color: var(--accent); }
+  .howto .tip b {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .howto .tip svg {
+    vertical-align: -3px;
+    margin-inline-end: 6px;
+    color: var(--accent);
+  }
 
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+  }
   .btn {
-    display: inline-block; border: 1px solid transparent; border-radius: 13px;
-    background: var(--accent); color: var(--surface); cursor: pointer;
-    font: 700 18px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-    padding: 14px 28px; margin: 2px 4px;
-    transition: transform 150ms ease-out, background-color 150ms ease-out;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: var(--accent);
+    color: #20180f;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 1.0625rem;
+    font-weight: 700;
+    line-height: 1;
+    padding: 14px 26px;
+    transition: transform 150ms ease-out, background-color 150ms ease-out, opacity 150ms ease-out;
     -webkit-tap-highlight-color: transparent;
   }
-  .btn.ghost { background: var(--raised); color: var(--text); }
+  .btn.ghost {
+    background: var(--raised);
+    color: var(--text);
+    border-color: rgba(247, 234, 208, 0.14);
+  }
   @media (hover: hover) {
     .btn:hover { background: #ffc46b; }
-    .btn.ghost:hover { background: #38291a; }
+    .btn.ghost:hover { background: #3b2d1b; }
   }
   .btn:not(:disabled):active { transform: scale(0.96); }
-  /* Keyboard users get a ring the mouse never sees: the button is reachable by
-     Tab, so it must show where focus is. */
   .btn:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 
-  .best { margin: 14px 0 0; font: 400 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--muted); }
+  .best {
+    margin: 14px 0 0;
+    font-size: 0.875rem;
+    line-height: 1.4;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
 
-  /* Entrance: the card's chunks arrive 100ms apart, each with opacity, 4px of blur
-     and 12px of rise over 300ms ease-out. Exits are shorter and smaller. */
-  .overlay:not(.hidden) .card { animation: card-in 300ms ease-out both; }
-  .overlay:not(.hidden) .stagger-1 { animation: rise-in 300ms ease-out 100ms both; }
-  .overlay:not(.hidden) .stagger-2 { animation: rise-in 300ms ease-out 200ms both; }
-  .overlay:not(.hidden) .stagger-3 { animation: rise-in 300ms ease-out 300ms both; }
-  @keyframes card-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
-  @keyframes rise-in { from { opacity: 0; filter: blur(4px); transform: translateY(12px); } to { opacity: 1; filter: blur(0); transform: translateY(0); } }
+  .overlay:not(.hidden):not(.exiting) .card { animation: card-in 300ms ease-out both; }
+  .overlay:not(.hidden):not(.exiting) .stagger-1 { animation: rise-in 300ms ease-out 100ms both; }
+  .overlay:not(.hidden):not(.exiting) .stagger-2 { animation: rise-in 300ms ease-out 200ms both; }
+  .overlay:not(.hidden):not(.exiting) .stagger-3 { animation: rise-in 300ms ease-out 300ms both; }
+  .overlay.exiting { opacity: 0; pointer-events: none; }
+  .overlay.exiting .card { animation: card-out 150ms ease-out both; }
+
+  @keyframes card-in {
+    from { opacity: 0; transform: translateY(12px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes rise-in {
+    from { opacity: 0; filter: blur(4px); transform: translateY(12px); }
+    to { opacity: 1; filter: blur(0); transform: translateY(0); }
+  }
+  @keyframes card-out {
+    from { opacity: 1; filter: blur(0); transform: translateY(0) scale(1); }
+    to { opacity: 0; filter: blur(4px); transform: translateY(-12px) scale(0.99); }
+  }
 
   @media (prefers-reduced-motion: reduce) {
-    .overlay:not(.hidden) .card,
-    .overlay:not(.hidden) .stagger-1,
-    .overlay:not(.hidden) .stagger-2,
-    .overlay:not(.hidden) .stagger-3 { animation: fade-in 150ms ease-out both; }
-    .btn { transition: opacity 150ms ease-out; }
+    .overlay:not(.hidden):not(.exiting) .card,
+    .overlay:not(.hidden):not(.exiting) .stagger-1,
+    .overlay:not(.hidden):not(.exiting) .stagger-2,
+    .overlay:not(.hidden):not(.exiting) .stagger-3 { animation: fade-in 150ms ease-out both; }
+    .overlay.exiting .card { animation: fade-out 150ms ease-out both; }
+    .btn { transition: opacity 150ms ease-out, background-color 150ms ease-out; }
   }
   @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
 
-  /* A staged scene (?shot= / ?state=) is a still for a screenshot: the card is
-     shown in its final state instead of mid-entrance, so the still is the same
-     every run. The live game keeps its animation. */
   [data-shot] .overlay:not(.hidden) .card,
   [data-shot] .overlay:not(.hidden) .stagger-1,
   [data-shot] .overlay:not(.hidden) .stagger-2,
@@ -111,20 +242,21 @@
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Emberwood Survival: gather wood, stone and berries by day, build a campfire, and keep the wolves back at night"></canvas>
+<canvas id="game" aria-label="Emberwood Survival: gather wood, stone and berries by day, craft fires, walls and traps before dusk, and fend off wolves at night"></canvas>
 <p id="status" role="status" aria-live="polite"></p>
 
 <div class="overlay" id="overlay-title">
   <div class="card" role="dialog" aria-label="Emberwood Survival">
+    <p class="eyebrow">Wilderness Survival</p>
     <h1>Emberwood</h1>
-    <p class="tagline stagger-1">A survival game in an autumn forest. Gather by day, build by dusk, and keep the wolves back when the dark comes.</p>
+    <p class="tagline stagger-1">Forage an autumn forest by day, raise campfires, palisades and spike traps by dusk, and survive the wolf packs at night.</p>
     <div class="howto stagger-2">
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 14V6M8 6L4 10M8 6l4 4"/></svg><b>Move</b> A / D or ← →, click to walk</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 13L13 3M13 3h-5M13 3v5"/></svg><b>Gather</b> hold E beside trees, rocks, bushes</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2c2 3 3 5 3 7a3 3 0 11-6 0c0-2 1-4 3-7z"/></svg><b>Build</b> B campfire · Q wall · T torch</div>
-      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="6"/><path d="M8 5v3l2 2"/></svg><b>Survive</b> Space swings the axe · Enter eats · night brings wolves</div>
+      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 14V6M8 6L4 10M8 6l4 4"/></svg><b>Move</b> A / D, Arrows, or click</div>
+      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 13L13 3M13 3h-5M13 3v5"/></svg><b>Gather</b> hold E near trees &amp; rocks</div>
+      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2c2 3 3 5 3 7a3 3 0 11-6 0c0-2 1-4 3-7z"/></svg><b>Build</b> B fire · Q wall · R trap · U axe</div>
+      <div class="tip"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="6"/><path d="M8 5v3l2 2"/></svg><b>Survive</b> Space swing · Enter eat · C roast</div>
     </div>
-    <div class="stagger-3">
+    <div class="actions stagger-3">
       <button class="btn" id="btn-start" type="button">Start surviving</button>
       <button class="btn ghost" id="btn-mute" type="button">Sound: On</button>
     </div>
@@ -135,8 +267,11 @@
 <div class="overlay hidden" id="overlay-pause">
   <div class="card" role="dialog" aria-label="Paused">
     <h2>Paused</h2>
-    <p class="tagline">The forest waits for you.</p>
-    <button class="btn" id="btn-resume" type="button">Resume</button>
+    <p class="tagline">The autumn woods hold their breath.</p>
+    <div class="actions">
+      <button class="btn" id="btn-resume" type="button">Resume</button>
+      <button class="btn ghost" id="btn-restart" type="button">Title screen</button>
+    </div>
   </div>
 </div>
 
@@ -145,8 +280,11 @@
     <h2>Night fell</h2>
     <p class="stat" id="over-days"></p>
     <p class="stat" id="over-score"></p>
+    <p class="substat" id="over-summary"></p>
     <p class="cause" id="over-cause"></p>
-    <button class="btn" id="btn-again" type="button">Survive again</button>
+    <div class="actions">
+      <button class="btn" id="btn-again" type="button">Survive again</button>
+    </div>
   </div>
 </div>
 

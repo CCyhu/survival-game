@@ -1,19 +1,14 @@
-// Emberwood Survival, rebuilt for the best-survival-game-01 bounty (Node 22, standard
-// library only): a 2D canvas survival game in an autumn forest — gather wood, stone and
-// berries by day, build campfires and walls before dusk, and keep the wolves back at
-// night while hunger drains and each dawn gets harder. This rebuild keeps that game and
-// rebuilds how it runs: a fixed-step loop, pooled particles, pre-rendered backgrounds,
-// an explicit state table for its screens and phases, and a HUD whose meters, banner
-// and named inventory slots read at a glance. The game is this directory's game/
-// folder, plain static files a desktop browser loads offline (game/index.html and its
-// ES modules, no library and no network request), and this program hands it in: it
-// copies game/ and screenshots/ from beside this file to /output and writes
-// /output/dossier.json, the summary the judge reads, with the vendored make.fun
-// library. The 3 or 4 screenshots in screenshots/ (the first by name is the cover)
-// are real renders of the game's own code, staged by game/src/shots.js.
+// Emberwood Survival entry point (Node 22, standard library only) for the
+// best-survival-game-20261130-2200 bounty (makefun anchor 509671d38a7fc5e4d20d389ebe556cb704e4fb52 round 34428361).
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// Packages the offline 2D canvas survival game from game/ and the four rendered
+// stills from screenshots/ into /output (or MAKEFUN_OUTPUT_DIR locally), then
+// generates /output/dossier.json via vendor/makefun-game.ts. The game itself
+// runs a fixed 1/60s loop across a 2400px autumn forest clearing with day/dusk/night
+// cycles, health/hunger/warmth needs, 5-slot inventory, campfires, palisades,
+// spike traps, cooking, axe upgrades, and multi-variant wolf pack AI.
+//
+// Run locally with `node serve.ts` (http://localhost:8080) and verify packaging via:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';

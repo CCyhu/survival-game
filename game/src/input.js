@@ -1,10 +1,8 @@
-// One input manager for every device the game listens to. Raw events (keydown, keyup,
-// pointerdown, blur) become semantic actions here and nowhere else: held keys steer
-// and gather, one-shot presses queue as bit flags and are taken once by the loop, so a
-// press between two frames is never lost and never counted twice. Clicking the canvas
-// sets a walk target; clicking an inventory slot selects it (the renderer owns the slot
-// geometry, so the click is reported in logical field coordinates and the loop decides
-// what it hit).
+// Unified input manager for keyboard and mouse.
+// Converts raw DOM events (keydown, keyup, pointerdown, blur) into semantic game
+// actions: held keys steer and gather; pulse actions queue as bit flags and are
+// consumed once per step so presses between frames are never lost or doubled.
+
 import { FIELD } from './config.js';
 
 export const ACTION_CONFIRM = 1;
@@ -13,13 +11,11 @@ export const ACTION_SWING = 4;
 export const ACTION_USE = 8;
 export const ACTION_BUILD_FIRE = 16;
 export const ACTION_BUILD_WALL = 32;
-export const ACTION_CRAFT_TORCH = 64;
+export const ACTION_BUILD_TRAP = 64;
+export const ACTION_CRAFT_TORCH = 128;
+export const ACTION_COOK_MEAT = 256;
+export const ACTION_UPGRADE_AXE = 512;
 
-/**
- * The whole keymap in one table: physical code -> what it means. Held actions steer
- * for as long as the key is down; pulse actions fire once per press (key repeat is
- * ignored, so holding Space never queues a dozen swings).
- */
 const KEYMAP = [
   { codes: ['ArrowLeft', 'KeyA'], kind: 'left' },
   { codes: ['ArrowRight', 'KeyD'], kind: 'right' },
@@ -29,8 +25,11 @@ const KEYMAP = [
   { codes: ['KeyP', 'Escape'], kind: 'pulse', action: ACTION_PAUSE },
   { codes: ['KeyB'], kind: 'pulse', action: ACTION_BUILD_FIRE },
   { codes: ['KeyQ'], kind: 'pulse', action: ACTION_BUILD_WALL },
+  { codes: ['KeyR'], kind: 'pulse', action: ACTION_BUILD_TRAP },
   { codes: ['KeyT'], kind: 'pulse', action: ACTION_CRAFT_TORCH },
-  { codes: ['Digit1', 'Digit2', 'Digit3', 'Digit4'], kind: 'select' },
+  { codes: ['KeyC'], kind: 'pulse', action: ACTION_COOK_MEAT },
+  { codes: ['KeyU'], kind: 'pulse', action: ACTION_UPGRADE_AXE },
+  { codes: ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'], kind: 'select' },
 ];
 
 const CODE_TO_KEY = new Map();
@@ -51,7 +50,11 @@ export function createInput(canvas) {
     const scale = Math.min(rect.width / FIELD.width, rect.height / FIELD.height);
     const ox = (rect.width - FIELD.width * scale) / 2;
     const oy = (rect.height - FIELD.height * scale) / 2;
-    return { x: (event.clientX - rect.left - ox) / scale, y: (event.clientY - rect.top - oy) / scale };
+    return {
+      x: (event.clientX - rect.left - ox) / scale,
+      y: (event.clientY - rect.top - oy) / scale,
+      button: event.button,
+    };
   }
 
   window.addEventListener('keydown', (event) => {
@@ -67,6 +70,7 @@ export function createInput(canvas) {
     }
     event.preventDefault();
   });
+
   window.addEventListener('keyup', (event) => {
     const key = CODE_TO_KEY.get(event.code);
     if (!key) return;
@@ -74,26 +78,35 @@ export function createInput(canvas) {
     else if (key.kind === 'right') right = false;
     else if (key.kind === 'gather') gather = false;
   });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
+
   window.addEventListener('blur', () => {
     left = false;
     right = false;
     gather = false;
   });
+
   canvas.addEventListener('pointerdown', (event) => {
-    click = logicalPoint(event);
-    actions |= ACTION_CONFIRM;
+    const pt = logicalPoint(event);
+    if (event.button === 2) {
+      actions |= ACTION_SWING;
+      click = pt;
+    } else {
+      click = pt;
+      actions |= ACTION_CONFIRM;
+    }
+  });
+
+  canvas.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
   });
 
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
     direction() {
       return (right ? 1 : 0) - (left ? 1 : 0);
     },
     gatherHeld() {
       return gather;
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
     takeActions() {
       const taken = actions;
       actions = 0;
@@ -104,7 +117,6 @@ export function createInput(canvas) {
       select = null;
       return taken;
     },
-    /** The last canvas click in logical field coordinates, taken once. */
     takeClick() {
       const taken = click;
       click = null;

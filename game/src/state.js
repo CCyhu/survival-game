@@ -1,15 +1,15 @@
-// The game's state machine, in one table. Two axes, no hidden booleans:
+// Explicit finite state machine for screens and day-night phases.
+// Two orthogonal axes, with zero hidden boolean flags:
 //
-//   screens — title / playing / paused / over — what the player sees, which DOM
-//     overlay is up, and whether the world runs;
-//   phases — day / dusk / night — where the clock is inside a playing game, and
-//     what the world is allowed to do (wolves only spawn at night).
+//   screens — title / playing / paused / over — controls which DOM overlay is
+//     visible, whether the simulation runs live or in attract mode, and whether
+//     player input is accepted.
+//   phases  — day / dusk / night — controls light levels, campfire urgency,
+//     wolf spawning, and ambient weather.
 //
-// A transition is a table lookup: `transition(screen, event)` returns the next
-// screen, or the same one when the event means nothing there. The loop never
-// sets a screen by hand. `?state=<name>` stages one state alone for a look —
-// title, playing, paused, day, dusk, night or over — so every state can be
-// rendered and checked without playing through to it.
+// Every screen transition goes through `transition(screen, event)` so invalid
+// transitions are impossible. `?state=<name>` stages any single state directly
+// (title, playing, paused, day, dusk, night, over) for isolated visual inspection.
 
 export const SCREENS = {
   TITLE: 'title',
@@ -24,12 +24,6 @@ export const PHASES = {
   NIGHT: 'night',
 };
 
-/**
- * One row per screen: which DOM overlay it shows (null means none), whether the
- * world advances, whether the player can act, and which events move it where.
- * `world: 'attract'` runs the clock with nothing able to hurt or score, the
- * living backdrop behind the title card.
- */
 export const STATE_TABLE = {
   title: {
     overlay: 'title',
@@ -47,7 +41,7 @@ export const STATE_TABLE = {
     overlay: 'pause',
     world: 'frozen',
     input: false,
-    on: { pause: 'playing', confirm: 'playing', clickResume: 'playing' },
+    on: { pause: 'playing', confirm: 'playing', clickResume: 'playing', clickRestart: 'title' },
   },
   over: {
     overlay: 'over',
@@ -57,24 +51,22 @@ export const STATE_TABLE = {
   },
 };
 
-/** One row per phase: what the light is doing and what the night brings. */
 export const PHASE_TABLE = {
   day: { darkness: 0, wolves: false, banner: null },
   dusk: { darkness: 0.5, wolves: false, banner: 'dusk' },
   night: { darkness: 1, wolves: true, banner: 'night' },
 };
 
-/** Every state the `?state=` switcher can stage, in the order it lists them. */
 export const DEBUG_STATES = ['title', 'playing', 'paused', 'day', 'dusk', 'night', 'over'];
 
-/** The next screen for `event` in `screen`, or `screen` when nothing moves. */
+/** Return the next screen for `event` from `screen`, or `screen` if no transition applies. */
 export function transition(screen, event) {
   const row = STATE_TABLE[screen];
   if (!row) return screen;
   return row.on[event] || screen;
 }
 
-/** The `?state=` value from a query string, or null when it names no state. */
+/** Extract a validated `?state=` parameter from a URL search string, or null. */
 export function debugStateFromSearch(search) {
   const name = new URLSearchParams(search).get('state');
   return DEBUG_STATES.includes(name) ? name : null;
